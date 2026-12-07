@@ -193,6 +193,30 @@ def test_local_bootstrap_mode_and_key_are_shared_server_only_references() -> Non
         )
 
 
+def test_vibemind_einstieg_settings_reach_learnhouse_api_and_default_to_off() -> None:
+    services = _load(COMPOSE_PATH)["services"]
+    assert isinstance(services, dict)
+    api = services["learnhouse-api"]
+    web = services["learnhouse-web"]
+    assert isinstance(api, dict)
+    assert isinstance(web, dict)
+    api_environment = api["environment"]
+    web_environment = web["environment"]
+    assert isinstance(api_environment, dict)
+    assert isinstance(web_environment, dict)
+
+    # Unset = empty = the entry stays off; only the API reads these settings.
+    for variable in (
+        "LEARNHOUSE_VIBEMIND_EINSTIEG",
+        "LEARNHOUSE_VIBEMIND_ORG_SLUG",
+        "LEARNHOUSE_VIBEMIND_WEB_URL",
+        "VIBEMIND_ZUGANG_URL",
+        "VIBEMIND_ZUGANG_ORGANISATION",
+    ):
+        assert api_environment[variable] == f"${{{variable}:-}}"
+        assert variable not in web_environment
+
+
 def test_learning_bootstrap_uses_internal_api_service_address() -> None:
     services = _load(COMPOSE_PATH)["services"]
     assert isinstance(services, dict)
