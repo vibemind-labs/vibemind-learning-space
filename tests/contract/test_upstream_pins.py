@@ -21,7 +21,8 @@ EXPECTED = {
         # vibemind/learning: the Learning extension rescued from the running image (25.10.);
         # the old pin 1363478 existed in no branch of the fork. 30.10.: the fork live on the VM.
         # 12.11.: vibemind/learning with the access-log token masking (API image learning-ba13c689).
-        "commit": "2fea0266dca52058c6a32cf9da4ff87f8f2737e2",
+        # 08.12.: vibemind/learning with the sign-in via VibeMind (API image learning-cda5df34).
+        "commit": "cda5df346290381e2dba17dd8d2fbf8353c437ea",
         "license": "AGPL-3.0-only",
     },
     "penecho": {
