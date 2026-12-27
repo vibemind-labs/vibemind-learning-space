@@ -5,7 +5,7 @@ from uuid import uuid4
 
 import pytest
 from pydantic import ValidationError
-from sqlalchemy import create_engine, event
+from sqlalchemy import create_engine, event, select
 from sqlalchemy.orm import sessionmaker
 
 from spaces.learning.bridge.dispatcher import InMemoryReceiptStore, LearningDispatcher
@@ -177,6 +177,22 @@ def test_start_ohne_freigegebene_fassung_wird_abgelehnt(tmp_path: Path) -> None:
     assert service.neueste_revision(course_id) is None
     with pytest.raises(LookupError, match="adaptive course revision has no approved items"):
         _start(service, course_id, 3)
+    engine.dispose()
+
+
+@pytest.mark.parametrize("ablauf", ["anpassend", "liste"])
+def test_start_faellt_nicht_still_auf_eine_alte_fassung_zurueck(tmp_path: Path, ablauf: str) -> None:
+    # The newest revision has only tasks this service cannot grade: no session, not one on revision 1.
+    engine, factory, course_id, _ = _build(tmp_path, revisionen=(1, 2))
+    with factory() as db, db.begin():
+        for item in db.scalars(select(AdaptiveItem).where(AdaptiveItem.course_revision == 2)):
+            item.item_type = "open"
+    service = AdaptiveSessionService(factory)  # without a rubric evaluator
+    assert service.neueste_revision(course_id) == 2
+    with pytest.raises(LookupError, match="adaptive course revision has no approved items"):
+        _start(service, course_id, 1, ablauf=ablauf)
+    with factory() as db:
+        assert db.scalars(select(LearningSession)).all() == []
     engine.dispose()
 
 

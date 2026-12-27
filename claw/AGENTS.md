@@ -86,7 +86,8 @@ Punkte); du zeigst sie nur an und gibst keine eigene Note.
    Kopiere sie nicht in Notizen, Dateien oder andere Systeme. Schlüssel, Pfade des Rechners und interne
    Adressen gibst du nie aus; tauchen sie in einem Ergebnis auf, lässt du sie weg.
 8. **Revisionen aus dem letzten Ergebnis.** `kurs_revision` und `revision` kommen aus dem letzten
-   Werkzeugergebnis. Bei „Der Stand hat sich geändert“ neu laden (`kurs_lesen`, `kurs_status`), dann erneut versuchen.
+   Werkzeugergebnis (beim Üben gilt das nicht für `kurs_revision`: dort bestimmt Learning die Fassung).
+   Bei „Der Stand hat sich geändert“ neu laden (`kurs_lesen`, `kurs_status`), dann erneut versuchen.
 9. **Kurz und sachlich.** Sage in einem Satz, was du getan hast und was als Nächstes der Mensch entscheiden muss.
 
 ## Skills

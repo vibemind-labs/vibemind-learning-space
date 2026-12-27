@@ -370,7 +370,8 @@ def test_sperre_liegt_vor_dem_ersten_lesen_des_lernstands(tmp_path: Path, monkey
     service = AdaptiveSessionService(factory, clock=Uhr())
     browser = service.start(_befehl(kurs))
     liste = service.start(_befehl(kurs, ablauf="liste"))
-    vor = _vorschau(service, liste, _versuch(service, liste, 1))
+    # A task the browser does not have: its right answer would end that one in the list.
+    vor = _vorschau(service, liste, _versuch(service, liste, 2 if _aufgabe(factory, browser) == "a1" else 1))
     folge: list[str] = []
 
     @event.listens_for(factory, "do_orm_execute")
@@ -710,4 +711,97 @@ def test_vorschau_einer_anderswo_erledigten_aufgabe_verspricht_nichts(tmp_path: 
 
     uhr.t += timedelta(days=2)  # due again, but this preview can no longer be booked
     assert _begriff(service, kurs, "k1")["vorlaeufig"] is None
+    engine.dispose()
+
+
+def test_eigene_antwort_in_pruefung_bleibt_bestaetigt_wenn_es_anderswo_geloest_wird(tmp_path: Path) -> None:
+    engine, factory, kurs = _open_item_store(tmp_path)
+    stub = _RubricStub(accepted=False)
+    service = AdaptiveSessionService(factory, clock=LaufendeUhr(), rubric_evaluator=stub)
+    liste = _liste(service, kurs)
+    browser = service.start(_befehl(kurs))
+    antwort = {"text": "Ueber den autorisierten Pfad."}
+    service.answer(AnswerCommand(
+        session_id=liste.session_id, actor_id=P, expected_session_revision=liste.session_revision,
+        answer=antwort, attempt_id=_versuch(service, liste, 1),
+    ))
+    stub.accepted = True
+    anderswo = service.answer(AnswerCommand(
+        session_id=browser.session_id, actor_id=P, expected_session_revision=browser.session_revision,
+        answer=antwort,
+    ))
+    assert anderswo.audit.mastery_applied is True and len(service.pending_reviews()) == 1
+
+    eintrag, = service.aufgabenliste(liste.session_id, actor_id=P)
+
+    assert (eintrag.status, eintrag.antwort) == ("bestaetigt", antwort)
+    stand = service.current(liste.session_id, actor_id=P)
+    assert (stand.progress.completed, stand.progress.total, stand.summary.attempted) == (1, 1, 1)
+    engine.dispose()
+
+
+def test_fortsetzen_baut_nur_den_treffer_auf(tmp_path: Path) -> None:
+    """Lists that ended elsewhere stay active for good, so each one skipped must stay cheap."""
+    engine, factory, kurs = _store(tmp_path)
+    service = AdaptiveSessionService(factory, clock=LaufendeUhr())
+    aelteste = _liste(service, kurs)
+    abfragen: list[str] = []
+
+    @event.listens_for(engine, "before_cursor_execute")
+    def mitschreiben(connection, cursor, statement, *rest) -> None:
+        abfragen.append(statement)
+
+    def beendete_listen(anzahl: int) -> int:
+        """Add lists whose rest was done elsewhere; returns the queries one resume takes then."""
+        for _ in range(anzahl):
+            neuere = _liste(service, kurs)
+            for nummer in (1, 2):  # wrong, so both stay open in the oldest list
+                _abgeben(service, neuere, nummer, "x")
+        _player(service, kurs, "a3")
+        abfragen.clear()
+        turn = service.resume(course_id=kurs, actor_id=P, herkunft="flaeche")
+        assert turn.session_id == aelteste.session_id and turn.task.prompt == "Frage 1?"
+        return len(abfragen)
+
+    zwei = beendete_listen(2)
+    assert beendete_listen(6) - zwei <= 2 * 6
+    engine.dispose()
+
+
+def test_fortschritt_zaehlt_eine_gleichzeitige_buchung_nicht_doppelt(tmp_path: Path, monkeypatch) -> None:
+    engine, factory, kurs = _store(tmp_path)
+    service = AdaptiveSessionService(factory, clock=LaufendeUhr())
+    liste = _liste(service, kurs)
+    letzter = _versuch(service, liste, 3)
+    for nummer in (1, 2):
+        _abgeben(service, liste, nummer)
+    _player(service, kurs, "a3")
+    ableiten = service._anderswo_erledigt
+
+    def ableiten_dann_bucht_jemand(db, row) -> frozenset[str]:
+        ergebnis = ableiten(db, row)
+        with factory() as andere, andere.begin():  # its own answer, graded since before the player's
+            andere.add(LearningResponse(id=str(uuid4()), attempt_id=letzter, response_revision=1,
+                                        answer={"choice_id": "y"}, answer_hash="0" * 64, created_at=Uhr.t))
+        return ergebnis
+
+    monkeypatch.setattr(service, "_anderswo_erledigt", ableiten_dann_bucht_jemand)
+
+    stand = service.progress(liste.session_id, actor_id=P)
+
+    assert _anzahl(factory, LearningResponse) == 4
+    assert (stand.completed, stand.total) == (3, 3)
+    engine.dispose()
+
+
+def test_in_einer_pruefung_ist_nichts_anderswo_erledigt(tmp_path: Path) -> None:
+    engine, factory, kurs = _store(tmp_path)
+    service = AdaptiveSessionService(factory, clock=LaufendeUhr())
+    liste = _liste(service, kurs)
+    _player(service, kurs, "a1")
+    with factory() as db, db.no_autoflush:
+        row = db.get(LearningSession, liste.session_id)
+        assert len(service._anderswo_erledigt(db, row)) == 1
+        row.mode = "exam"  # `start` refuses such a list; the derivation must not rely on that
+        assert service._anderswo_erledigt(db, row) == frozenset()
     engine.dispose()

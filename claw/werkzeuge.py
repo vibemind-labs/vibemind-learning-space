@@ -567,6 +567,7 @@ def _mcp(
     model: bool = False,
     write: bool = False,
     windowed: bool = False,
+    key_extra: dict[str, Any] | None = None,
     course_id: str | None = None,
     session_id: str | None = None,
     expected_revision: int | None = None,
@@ -591,6 +592,7 @@ def _mcp(
             event["confirmation"] = dict(confirmation)
         if write:
             keyed = {k: v for k, v in event.items() if k not in ("invocation_id", "correlation_id")}
+            keyed.update(key_extra or {})  # tells calls apart without being sent
             event["idempotency_key"] = (
                 _fenster.key(tool, keyed) if windowed else idempotency_key(tool, keyed)
             )
@@ -615,16 +617,18 @@ def sitzung_starten(
     """Start a practice session for a published course. `modus` is "training" (feedback and
     hints; `blueprint` may set {"max_attempts": 1-500} and "item_types", e.g. ["penecho_canvas"]
     for drawing tasks only) or "exam" (no hints; `blueprint` must
-    be {"item_count": 1-200}, optionally "item_types"). `kurs_revision` is ignored, leave it out:
-    Learning always takes the newest approved tasks. Returns the session with its `session_id`
-    and `revision`.
+    be {"item_count": 1-200}, optionally "item_types"). `kurs_revision` is ignored for the choice
+    of tasks, leave it out: Learning always takes the newest approved tasks. The same call within
+    10 minutes returns the session already started, even if a new revision was released since;
+    only then name the new `kurs_revision` to get a new session. Returns the session with its
+    `session_id` and `revision`.
     """
-    del kurs_revision  # older callers still send it
     return _mcp(
         "learning.session.start",
         "learning_session_start",
         write=True,
         windowed=True,
+        key_extra=None if kurs_revision is None else {"kurs_revision": kurs_revision},
         course_id=course_id,
         payload={
             "mode": modus,

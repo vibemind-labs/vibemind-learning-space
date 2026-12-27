@@ -252,6 +252,24 @@ def test_sitzung_starten_window_reuses_then_renews_the_key(
     assert second != first and second.startswith("claw-")
 
 
+def test_sitzung_starten_named_revision_changes_only_the_key(
+    fake_mcp: FakeMcp, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Shortly after a release the same call would replay the session on the old revision.
+    monkeypatch.setattr(werkzeuge, "_fenster", werkzeuge.Idempotenzfenster(clock=_Clock()))
+
+    def start(kurs_revision: int | None) -> tuple[str, dict[str, Any]]:
+        werkzeuge.sitzung_starten(COURSE, "training", kurs_revision=kurs_revision)
+        e = fake_mcp.last_event
+        rest = {k: v for k, v in e.items() if k not in ("invocation_id", "correlation_id", "idempotency_key")}
+        return e["idempotency_key"], rest
+
+    ohne, alt, neu = start(None), start(2), start(3)
+    assert len({ohne[0], alt[0], neu[0]}) == 3
+    assert start(2)[0] == alt[0] and start(None)[0] == ohne[0]  # a retry still replays
+    assert ohne[1] == alt[1] == neu[1]  # Learning never gets the revision
+
+
 def test_antwort_geben_key_stays_deterministic(
     fake_mcp: FakeMcp, monkeypatch: pytest.MonkeyPatch
 ) -> None:

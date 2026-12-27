@@ -885,3 +885,66 @@ def test_anderswo_erledigte_aufgabe_ist_ein_zustandskonflikt(tmp_path: Path) -> 
         "anderswo_erledigt", None, None,
     )
     engine.dispose()
+
+
+def test_hinweis_auf_eine_anderswo_beendete_liste_ist_ein_zustandskonflikt(tmp_path: Path) -> None:
+    # The same code as for a list whose end is stored.
+    engine, dispatcher, course_id, factory = _liste_dispatcher(tmp_path)
+    turn = _liste_starten(dispatcher, course_id)
+
+    def hinweis() -> dict:
+        return _call(dispatcher, "learning_hint_request",
+                     _event("learning.hint.request", session_id=turn["session_id"]))
+
+    assert hinweis()["state"] == "completed"
+    service = AdaptiveSessionService(factory)
+    for nummer in (1, 2, 3):
+        service.record_sequence_answer(actor_id="student-mcp", course_id=course_id,
+                                       activity_id=f"activity-{nummer}", selected=["a"])
+    with factory() as db:
+        assert db.get(LearningSession, turn["session_id"]).state == "active"
+    abgeleitet = hinweis()
+    with factory() as db, db.begin():
+        db.get(LearningSession, turn["session_id"]).state = "completed"
+    gespeichert = hinweis()
+
+    assert abgeleitet["state"] == gespeichert["state"] == "rejected"
+    assert abgeleitet["error"] == gespeichert["error"]
+    assert abgeleitet["error"]["code"] == "session_state_conflict"
+    engine.dispose()
+
+
+@pytest.mark.parametrize("weg", ["answer", "confirm"])
+def test_wiederholte_buchung_liefert_die_gespeicherte_antwort_auch_wenn_es_anderswo_erledigt_ist(
+    tmp_path: Path, weg: str
+) -> None:
+    engine, dispatcher, course_id, factory = _liste_dispatcher(tmp_path)
+    turn = _liste_starten(dispatcher, course_id)
+    eintrag = next(
+        e for e in _task_list(dispatcher, turn["session_id"])["result"]["aufgaben"]
+        if e["task"]["prompt"] == "Frage 2?"
+    )
+    ziel = {"attempt_id": eintrag["attempt_id"]}
+    if weg == "answer":
+        inhalt: dict[str, object] = {"answer": {"choice_id": "a"}, **ziel}
+    else:
+        vor = _preview(dispatcher, turn, {"answer": {"choice_id": "a"}, **ziel})
+        inhalt = {"vorbewertung_id": vor["result"]["vorbewertung"]["id"], **ziel}
+
+    def buchen(schluessel: str) -> dict:
+        return _call(dispatcher, f"learning_task_{weg}", _event(
+            f"learning.task.{weg}", session_id=turn["session_id"],
+            expected_revision=turn["session_revision"], idempotency_key=schluessel, payload=inhalt,
+        ))
+
+    erste = buchen("buchung-1")
+    assert erste["state"] == "completed", erste
+    AdaptiveSessionService(factory).record_sequence_answer(
+        actor_id="student-mcp", course_id=course_id, activity_id="activity-2", selected=["a"]
+    )
+
+    assert buchen("buchung-1") == erste
+    assert buchen("buchung-2")["error"]["code"] == "session_state_conflict"  # a new request is refused
+    nach = _task_list(dispatcher, turn["session_id"])["result"]["aufgaben"]
+    assert next(e for e in nach if e["attempt_id"] == eintrag["attempt_id"])["status"] == "bestaetigt"
+    engine.dispose()

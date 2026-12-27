@@ -507,6 +507,9 @@ class AdaptiveSessionService:
             for row in rows:
                 if herkunft_von(row) != herkunft:
                     continue
+                # Lists that ended elsewhere stay "active" for good: skip them before the whole turn.
+                if row.ablauf == "liste" and self._current_attempt(db, row) is None:
+                    continue
                 turn = self._turn(db, row)
                 if turn.state == "active":
                     return self._with_readback(turn)
@@ -1360,6 +1363,9 @@ class AdaptiveSessionService:
             if row.mode == "exam":
                 raise PermissionError("exam sessions do not expose hints")
             attempt = self._current_attempt(db, row)
+            if attempt is None and row.ablauf == "liste":
+                # The rest was done elsewhere: over, like a list whose end is stored.
+                raise PersistenceConflict("adaptive session is not active")
             item = db.get(AdaptiveItem, attempt.item_id) if attempt else None
             hints = item.scoring_config.get("hints", []) if item is not None else []
             if not isinstance(hints, list) or not hints or not isinstance(hints[0], str):
@@ -1469,9 +1475,10 @@ class AdaptiveSessionService:
         """A person confirms or overrides a held AI evaluation.
 
         The AI evaluation stays as evidence; a "manual" evaluation with the person's
-        score is added, mastery is credited from it (unless the same task was already counted
-        and was not due again when it was answered) and the review is resolved. The next
-        review date is planned from the decision.
+        score is added, mastery is credited from it and the review is resolved. An already
+        counted task is credited only if it was due when it was answered; the time of the answer
+        is compared with the date the concept is due NOW, as the date it had then is not stored.
+        The next review date is planned from the decision.
         """
         if decision not in {"confirm", "override"}:
             raise ValueError("review decision must be confirm or override")
@@ -2157,7 +2164,7 @@ class AdaptiveSessionService:
         the attempt was created. Only an accepted evaluation decides; for an answer held for review
         that is the person's one. Empty for adaptive sessions and exams. One query per list.
         """
-        if row.ablauf != "liste":
+        if row.ablauf != "liste" or row.mode != "training":
             return frozenset()
         eigener, eigene_aufgabe, eigene_antwort = (
             aliased(LearningAttempt), aliased(AdaptiveItem), aliased(LearningResponse)
@@ -2400,7 +2407,9 @@ class AdaptiveSessionService:
             .join(LearningAttempt, LearningAttempt.id == LearningResponse.attempt_id)
             .where(LearningAttempt.session_id == row.id)
         ) or 0
-        return SessionProgress(completed=beantwortet + len(anderswo), total=self._total(row))
+        total = self._total(row)
+        # An attempt booked between the two reads is in both numbers.
+        return SessionProgress(completed=min(beantwortet + len(anderswo), total), total=total)
 
     def _with_readback(self, turn: SessionTurn) -> SessionTurn:
         with self._session_factory() as db:
