@@ -400,6 +400,51 @@ def test_pruefung_wird_nie_fortgesetzt(tmp_path: Path, herkunft: str) -> None:
     engine.dispose()
 
 
+# ---- Offene Pruefungen im Ueberblick (KI-Sperre der Huelle) ----------------------------
+
+
+def test_ueberblick_nennt_offene_pruefungen_jeder_herkunft(tmp_path: Path) -> None:
+    engine, factory, course_id, _ = _build(tmp_path)
+    service = AdaptiveSessionService(factory)
+    wer = {"course_id": course_id, "actor_id": ACTOR}
+    assert service.ueberblick(**wer)["offene_pruefungen"] == []
+    _start(service, course_id, 2, "browser")  # eine Uebung ist keine Pruefung
+    assert service.ueberblick(**wer)["offene_pruefungen"] == []
+    pruefungen = [_start_mode(service, course_id, 2, "exam", h) for h in ("browser", "agent", "flaeche")]
+    for herkunft in ("flaeche", "browser"):
+        offen = service.ueberblick(**wer, herkunft=herkunft)["offene_pruefungen"]
+        assert sorted(offen, key=lambda e: e["session_id"]) == sorted(
+            ({"session_id": t.session_id, "task_id": t.task.id} for t in pruefungen), key=lambda e: e["session_id"])
+    # Nur die eigenen, nur dieser Kurs.
+    assert service.ueberblick(course_id=course_id, actor_id="lh-1-andere")["offene_pruefungen"] == []
+    assert service.ueberblick(course_id=str(uuid4()), actor_id=ACTOR)["offene_pruefungen"] == []
+    engine.dispose()
+
+
+@pytest.mark.parametrize("state", ["completed", "cancelled"])
+def test_ueberblick_nennt_beendete_pruefung_nicht(tmp_path: Path, state: str) -> None:
+    engine, factory, course_id, _ = _build(tmp_path)
+    service = AdaptiveSessionService(factory)
+    pruefung = _start_mode(service, course_id, 2, "exam", "browser")
+    with factory() as db, db.begin():
+        db.get(LearningSession, pruefung.session_id).state = state
+    assert service.ueberblick(course_id=course_id, actor_id=ACTOR)["offene_pruefungen"] == []
+    engine.dispose()
+
+
+def test_ueberblick_nennt_offene_pruefung_ohne_freigegebene_fassung(tmp_path: Path) -> None:
+    engine, factory, course_id, _ = _build(tmp_path, revisionen=(1,))
+    service = AdaptiveSessionService(factory)
+    pruefung = _start_mode(service, course_id, 1, "exam", "browser")
+    with factory() as db, db.begin():
+        for item in db.scalars(select(AdaptiveItem)):
+            item.quality_status = "review"
+    ueberblick = service.ueberblick(course_id=course_id, actor_id=ACTOR)
+    assert ueberblick["course_revision"] is None
+    assert [e["session_id"] for e in ueberblick["offene_pruefungen"]] == [pruefung.session_id]
+    engine.dispose()
+
+
 # ---- Herkunft: jeder Weg setzt nur eigene Sitzungen fort -------------------------------
 
 

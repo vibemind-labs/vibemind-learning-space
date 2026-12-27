@@ -159,9 +159,17 @@ nur durch „anderswo erledigt“ zu Ende waren, sind wieder offen.
 
 ## Bekannte Lücken, nicht Teil von A1
 
-- Die KI-Sperre erkennt eine offene Prüfungsaufgabe nur in einer Sitzung, die die Hülle kennt. Kennt sie die Sitzung
-  nicht, etwa nach einem Neustart, fragt sie den Überblick, und der nennt nur Übungssitzungen. Fällt zusätzlich
-  LearnHouse aus, prüft sie beim Inhaber-Zugang auch die Kurse nicht, die nur dort stehen. Beides war vorher schon so.
+- Die KI-Sperre findet eine offene Prüfung jetzt auch, wenn die Hülle die Sitzung nicht kennt, etwa nach einem
+  Neustart: Learning nennt offene Prüfungen im Überblick (`offene_pruefungen`). Learning und Hülle müssen dafür beide
+  neu sein; mit einem älteren Learning bleibt es beim alten Verhalten.
+- Geprüft wird nur, wenn jemand auf der Fläche etwas tut (öffnen, weiter, abgeben, bestätigen), und nur für diese
+  Person und die schon bekannten Sitzungen. Beginnt eine Prüfung im Browser, während die KI frei ist, bleibt sie frei
+  bis zur nächsten solchen Aktion dieser Person. Aktionen anderer Personen finden die Prüfung vorher nicht.
+- Fällt LearnHouse aus, sperrt beim Inhaber-Zugang die nächste Aktion nach Ablauf des Puffers (60 s). Frei wird die KI
+  erst mit einer weiteren Aktion, wenn die Kursliste wieder vollständig ist.
+- Eine im Browser abgebrochene Prüfung endet nie von selbst und lässt sich dort nicht fortsetzen. Sobald ihre Person auf
+  der Fläche übt, bleibt die KI für alle gesperrt. Vor dem Ausrollen lesend zählen, wie viele Prüfungen offen stehen
+  (Abfrage oben: `mode = 'exam'`, `state = 'active'`), und klären, wann eine als beendet gilt.
 - Die Verwaltung im Fork prüft die Anmelderegel eines Anbieters (zum Beispiel zwei Faktoren) bei keiner Aktion. Auch das
   war vorher so. Vor einer Öffnung ins Internet beheben.
 - Der Flächen-Port der Hülle und die Medien des Players prüfen die Person, aber kein Kursrecht.

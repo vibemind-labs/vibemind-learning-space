@@ -1035,6 +1035,97 @@ def test_alle_kurse_ohne_offene_aufgabe_frei() -> None:
     assert sperre.gesperrt() is False
 
 
+# ---- Offene Pruefungen, die die Huelle nicht kennt: Learning nennt sie im Ueberblick ----------------
+
+SID_X1 = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1"
+TASK_X1 = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb1"
+OFFEN_X1 = {"session_id": SID_X1, "task_id": TASK_X1}
+
+
+class MitPruefungen(ZweiKurse):
+    """Wie Learning wirklich antwortet: `session` ist nur eine Uebung, Pruefungen stehen in `offene_pruefungen`."""
+
+    def __init__(self, a: dict[str, Any] | None, b: dict[str, Any] | None) -> None:
+        super().__init__(a, b)
+        self.pruefungen: dict[str, Any] = {KURS: [], KURS_B: []}
+
+    def ueberblick(self, kw: dict[str, Any]) -> dict[str, Any]:
+        return {**super().ueberblick(kw), "offene_pruefungen": self.pruefungen[kw["course_id"]]}
+
+    def next(self, kw: dict[str, Any]) -> dict[str, Any]:
+        if kw["session_id"] != SID_X1:
+            return super().next(kw)
+        kurs = next((k for k, liste in self.pruefungen.items() if OFFEN_X1 in liste), None)
+        return {"session": _turn_in(SID_X1, TASK_X1, course_id=kurs) if kurs
+                else _turn_in(SID_X1, None, state="completed")}
+
+
+@pytest.mark.parametrize("kurs", [KURS, KURS_B])
+def test_neustart_offene_pruefung_haelt_die_sperre(kurs: str) -> None:
+    # Eben gestartete Huelle: die Person oeffnet Kurs B zum Ueben; die Pruefung laeuft in A oder in B selbst.
+    welt = MitPruefungen(None, turn_b(mode="training"))
+    welt.pruefungen[kurs] = [OFFEN_X1]
+    client, sperre, _ = bauen(welt.lern(), einstellung=E2)
+    sperre.frei()
+    assert client.post(f"/lernen/api/kurse/{KURS_B}/oeffnen").status_code == 200
+    assert sperre.gesperrt() is True
+    # Auch jede weitere Aktion der Uebung laesst sie zu; nach dem Ende der Pruefung ist die KI wieder frei.
+    assert client.post(f"/lernen/api/sitzungen/{SID_B}/weiter").status_code == 200
+    assert sperre.gesperrt() is True
+    welt.pruefungen[kurs] = []
+    assert client.post(f"/lernen/api/sitzungen/{SID_B}/weiter").status_code == 200
+    assert sperre.gesperrt() is False
+
+
+def test_uebung_ohne_offene_pruefung_bleibt_frei() -> None:
+    welt = MitPruefungen(turn(mode="training"), turn_b(mode="training"))
+    client, sperre, _ = bauen(welt.lern(), einstellung=E2)
+    for kurs in (KURS, KURS_B):
+        assert client.post(f"/lernen/api/kurse/{kurs}/oeffnen").status_code == 200
+        assert sperre.gesperrt() is False
+
+
+def test_eigene_pruefung_nach_der_abgabe_frei_bis_weiter() -> None:
+    # Wie bisher: zwischen Abgabe und `weiter` ist die KI frei, obwohl Learning die naechste Aufgabe schon offen hat.
+    welt = MitPruefungen(None, turn_b())
+    client, sperre, _ = bauen(welt.lern(), einstellung=E2)
+    welt.pruefungen[KURS_B] = [{"session_id": SID_B, "task_id": TASK_2}]
+    assert client.post(f"/lernen/api/kurse/{KURS_B}/oeffnen").status_code == 200
+    assert sperre.gesperrt() is True
+    welt.antwort_b = turn_b(TASK_2, completed=1, revision=2)
+    antwort = {"revision": 1, "answer": {"choice_id": "a"}}
+    assert client.post(f"/lernen/api/sitzungen/{SID_B}/antwort", json=antwort).status_code == 200
+    assert sperre.gesperrt() is False
+    # Eine andere offene Pruefung daneben haelt dagegen zu.
+    welt.pruefungen[KURS_B].append(OFFEN_X1)
+    assert client.post(f"/lernen/api/sitzungen/{SID_B}/antwort", json=antwort).status_code == 200
+    assert sperre.gesperrt() is True
+
+
+@pytest.mark.parametrize("wert", [None, "x", {}, [None], [{}], [{"session_id": "x", "task_id": TASK_X1}],
+                                  [{"session_id": SID_X1}]])
+def test_unlesbare_offene_pruefungen_bleibt_gesperrt(wert: Any) -> None:
+    welt = MitPruefungen(None, turn_b(mode="training"))
+    welt.pruefungen[KURS] = wert
+    client, sperre, _ = bauen(welt.lern(), einstellung=E2)
+    sperre.frei()
+    welt.next = lambda kw: {"session": turn_b(mode="training")}  # type: ignore[method-assign]
+    assert client.post(f"/lernen/api/kurse/{KURS_B}/oeffnen").status_code == 200
+    assert sperre.gesperrt() is True
+
+
+def test_ueberblick_des_eigenen_kurses_weg_bleibt_gesperrt() -> None:
+    welt = MitPruefungen(None, turn_b(mode="training"))
+    lern = welt.lern()
+    client, sperre, _ = bauen(lern, einstellung=E2)
+    assert client.post(f"/lernen/api/kurse/{KURS_B}/oeffnen").status_code == 200
+    assert sperre.gesperrt() is False
+    welt.stand[KURS_B] = LearningWeg("x")  # nur der eigene Kurs; die Uebung selbst bleibt lesbar
+    lern.antworten["learning_task_next"] = {"session": turn_b(mode="training")}
+    assert client.post(f"/lernen/api/sitzungen/{SID_B}/weiter").status_code == 200
+    assert sperre.gesperrt() is True
+
+
 # ---- Abschlusspruefung: Flaeche je Lernsitzung, veraltete Sitzungen, Bilder -------------
 
 SID_2 = "99999999-9999-4999-8999-999999999999"
@@ -2506,6 +2597,7 @@ def test_anderswo_erledigt_nimmt_nichts_mehr_an(weg: str) -> None:
     try:
         r = client.post(f"/lernen/api/sitzungen/{SID}/{weg}", json={"nummer": 1, "answer": {"text": "x"}})
         assert r.status_code == 409 and r.json()["code"] == "schon_bestaetigt"
+        assert r.json()["meldung"] == "Diese Aufgabe ist anderswo erledigt."
         assert _status(r.json()["stand"], 1) == "anderswo_erledigt"
         assert _keine_schreibenden_aufrufe(ll.lern) and penecho.aufnahme_rechtecke == []
         assert _status(_stand(client), 1) == "anderswo_erledigt"  # die Nummer blieb nicht belegt
@@ -3702,6 +3794,69 @@ def test_ausfall_der_kursliste_macht_die_ki_nicht_frei() -> None:
     assert sperre.gesperrt() is True
     lh.weg = False
     assert a.post(f"/lernen/api/sitzungen/{SID_PA}/weiter").status_code == 200
+    assert sperre.gesperrt() is False
+
+
+@pytest.mark.parametrize("pruefkurs", [KURS_P, KURS])
+def test_im_ueberblick_gefundene_pruefung_von_a_gibt_b_nicht_frei(pruefkurs: str) -> None:
+    """Die Sperre gilt fuer alle: As Pruefung (im geoeffneten oder in einem anderen Kurs) bleibt gemerkt, auch wenn A
+    den Kurs waehrend Bs Pruefung neu oeffnet."""
+    lern, a, b, lh, _, sperre = _zwei_personen()
+    lh.kurse[PA].append({"course_id": KURS, "titel": "Testkurs"})
+    ueberblick, naechste = lern.antworten["learning_course_overview"], lern.antworten["learning_task_next"]
+    welt = {"a_prueft": True, "b_modus": "training"}
+
+    def ueberblick_mit(kw: dict[str, Any]) -> dict[str, Any]:
+        offen = [OFFEN_X1] if welt["a_prueft"] and (lern.akteure[-1], kw["course_id"]) == (PA, pruefkurs) else []
+        return {**(ueberblick(kw) if kw["course_id"] == KURS_P else _ueberblick(None)), "offene_pruefungen": offen}
+
+    def next_(kw: dict[str, Any]) -> dict[str, Any]:
+        if kw["session_id"] == SID_X1:
+            return {"session": _turn_in(SID_X1, TASK_X1, course_id=pruefkurs) if welt["a_prueft"]
+                    else _turn_in(SID_X1, None, state="completed", course_id=pruefkurs)}
+        session = naechste(kw)["session"]
+        return {"session": {**session, "mode": welt["b_modus"]} if kw["session_id"] == SID_PB else session}
+
+    lern.antworten |= {"learning_course_overview": ueberblick_mit, "learning_task_next": next_}
+    oeffnen, weiter_b = f"/lernen/api/kurse/{KURS_P}/oeffnen", f"/lernen/api/sitzungen/{SID_PB}/weiter"
+    assert b.post(oeffnen).status_code == 200
+    assert sperre.gesperrt() is False
+    assert a.post(oeffnen).status_code == 200
+    assert b.post(weiter_b).status_code == 200
+    assert sperre.gesperrt() is True
+    # Bs Pruefung haelt die Sperre schon, waehrend A neu oeffnet; danach uebt B wieder.
+    welt["b_modus"] = "exam"
+    assert a.post(oeffnen).status_code == 200
+    welt["b_modus"] = "training"
+    assert b.post(weiter_b).status_code == 200
+    assert sperre.gesperrt() is True
+    welt["a_prueft"] = False
+    assert b.post(weiter_b).status_code == 200
+    assert sperre.gesperrt() is False
+
+
+def test_inhaber_unvollstaendige_kursliste_bleibt_gesperrt() -> None:
+    """Faellt LearnHouse aus, sieht der Inhaber nur die Liste der Umgebung: ein fehlender Kurs ist nicht pruefbar."""
+    lh, uhr = LearnHouse(), Uhr()
+    lh.kurse[ACTOR] = [{"course_id": KURS_P, "titel": "Kurs B"}]
+    uebung = turn(mode="training")
+    lern = FakeLern({
+        "learning_course_overview": lambda kw: {
+            **_ueberblick(uebung if kw["course_id"] == KURS else None), "offene_pruefungen": []},
+        "learning_task_next": {"session": uebung},
+    })
+    client, sperre, _ = bauen(lern, einstellung=E_LH, katalog=_katalog(lh, uhr))
+    assert client.post(f"/lernen/api/kurse/{KURS}/oeffnen").status_code == 200
+    assert sperre.gesperrt() is False
+    lh.weg = True
+    uhr.t += 60
+    # Der Notweg selbst geht weiter, nur die KI bleibt zu, auch solange die Fehlanzeige gepuffert ist.
+    for _ in range(2):
+        assert client.post(f"/lernen/api/sitzungen/{SID}/weiter").status_code == 200
+        assert sperre.gesperrt() is True
+    lh.weg = False
+    uhr.t += 60
+    assert client.post(f"/lernen/api/sitzungen/{SID}/weiter").status_code == 200
     assert sperre.gesperrt() is False
 
 

@@ -157,6 +157,7 @@ NICHT_BESTAETIGT = (
 # Listenkurs: Abgaben im Hintergrund (409 mit code).
 LAEUFT_SCHON = "Diese Aufgabe wird gerade bewertet."
 SCHON_BESTAETIGT = "Diese Aufgabe ist schon bestätigt."
+ANDERSWO_ERLEDIGT = "Diese Aufgabe ist anderswo erledigt."
 NICHT_IM_LISTENMODUS = "Bitte geben Sie diese Aufgabe über „Abgeben“ ab."
 # Text der Rueckmeldungskarte unter dem Urteil (nur Richtigkeit, nie die Zahl der Versuche).
 KARTE_RICHTIG = "Gut gemacht."
@@ -381,6 +382,25 @@ def _sperrt(turn: dict[str, Any]) -> bool:
     Ohne lesbaren Modus zaehlt die Aufgabe als Pruefung.
     """
     return _task(turn) is not None and turn.get("mode") != "training"
+
+
+def _offene_pruefungen(ueberblick: dict[str, Any]) -> list[tuple[str, str]]:
+    """(Sitzung, Aufgabe) je offener Pruefung laut Ueberblick. Ein aelteres Learning ohne das Feld: keine.
+
+    Ein unlesbares Feld ist ein Fehler (`LearningWeg`): es koennte eine offene Pruefung verdecken.
+    """
+    if "offene_pruefungen" not in ueberblick:
+        return []
+    eintraege = ueberblick["offene_pruefungen"]
+    if not isinstance(eintraege, list):
+        raise LearningWeg("offene_pruefungen")
+    offen = []
+    for eintrag in eintraege:
+        sid = _uuid(str(eintrag.get("session_id"))) if isinstance(eintrag, dict) else None
+        if sid is None or not isinstance(eintrag.get("task_id"), str):
+            raise LearningWeg("offene_pruefungen")
+        offen.append((sid, eintrag["task_id"]))
+    return offen
 
 
 def _nummer(turn: dict[str, Any]) -> int:
@@ -1904,8 +1924,10 @@ class Bruecke:
         Andere bekannte Sitzungen liest die Bruecke bei Learning neu, statt der gemerkten Aufgabe zu
         trauen (sie kann anderswo, etwa im Fork, laengst abgegeben sein). Ist Learning weg, bleibt es
         gesperrt; lehnt Learning eine gemerkte Sitzung ab, wird sie vergessen und ihr Kurs per Ueberblick
-        geprueft. Kurse ohne bekannte Sitzung (etwa nach einem Neustart) fragt die Bruecke per Ueberblick;
-        scheitert das, bleibt es gesperrt.
+        geprueft. Ungemerkte Pruefungen (etwa nach einem Neustart) nennt der Ueberblick jedes Kurses dieser
+        Person, auch neben einer bekannten Uebung; scheitert er oder ist die Kursliste unvollstaendig,
+        bleibt es gesperrt. Die Pruefung von `sitzung` selbst zaehlt nicht: nach ihrer Abgabe ist die KI
+        frei, bis `weiter` die naechste Aufgabe zeigt.
         """
         for andere_sid, andere in list(self._sitzungen.items()):
             if andere is sitzung or andere.gruppe is not None:
@@ -1939,12 +1961,12 @@ class Bruecke:
         if sitzung.gruppe is None:
             bekannt.add(sitzung.kurs.course_id)
         try:
-            eigene = self._katalog.kurse(sitzung.actor)
+            eigene, vollstaendig = self._katalog.kurse_mit_stand(sitzung.actor)
         except KeinZugang:
             # Diese Person ist entfernt: sie hat keine Kurse mehr, die die Sperre halten koennten. Nur ihre
             # Kurse entfallen; die Sperre fuer alle anderen richtet sich weiter nach deren Sitzungen.
             log.warning("Kurse einer entfernten Person uebersprungen")
-            eigene = ()
+            eigene, vollstaendig = (), True
         except UebersichtWeg as fehler:
             # LearnHouse weg: ein ungemerkter Kurs dieser Person koennte eine offene Pruefungsaufgabe haben.
             # Nicht pruefbar, also bleibt es gesperrt (wie ein gescheiterter Ueberblick), bis LearnHouse antwortet.
@@ -1952,17 +1974,22 @@ class Bruecke:
             self._sperre.unbekannt()
             return
         for kurs in eigene:
-            if kurs.course_id in bekannt:
-                continue
             try:
                 ueberblick = self._rufe(
                     sitzung.actor, "learning_course_overview", "learning.course.overview", course_id=kurs.course_id,
                     payload={"herkunft": HERKUNFT},
                 )
+                pruefungen = [p for p in _offene_pruefungen(ueberblick) if p[0] != sitzung.sid]
             except (LearningWeg, LearningAbgelehnt) as fehler:
                 log.warning("Sperre bleibt, Ueberblick fehlgeschlagen: %s", _typ(fehler))
                 self._sperre.unbekannt()
                 return
+            self._pruefungen_merken(kurs, sitzung.actor, pruefungen)
+            if pruefungen:
+                self._sperre.offen(pruefungen[0][1])
+                return
+            if kurs.course_id in bekannt:
+                continue  # seine Uebung ist oben schon gelesen
             laufend = ueberblick.get("session")
             task = _task(laufend) if isinstance(laufend, dict) else None
             andere_sid = _uuid(str(laufend.get("session_id"))) if isinstance(laufend, dict) else None
@@ -1975,7 +2002,17 @@ class Bruecke:
                 if _sperrt(laufend):
                     self._sperre.offen(task["id"])
                     return
+        if not vollstaendig:
+            # LearnHouse weg, der Inhaber sieht nur die Liste der Umgebung: wie bei `UebersichtWeg`.
+            log.warning("Sperre bleibt, Kursliste unvollstaendig")
+            self._sperre.unbekannt()
+            return
         self._sperre.frei()
+
+    def _pruefungen_merken(self, kurs: Kurs, actor: str, pruefungen: list[tuple[str, str]]) -> None:
+        """Offene Pruefungen merken: die Sperre gilt fuer alle, `_frei` liest sie danach auch fuer andere Personen."""
+        for sid, aufgabe_id in pruefungen:
+            self._sitzungen.setdefault(sid, _Sitzung(kurs, sid, actor, aufgabe_id))
 
     def _vormerken(self, sitzung: _Sitzung, turn: dict[str, Any]) -> int | None:
         """Naechste Aufgabe merken, ohne sie zu zeigen (das macht `weiter`)."""
@@ -2572,6 +2609,11 @@ class Bruecke:
         for alt in [k for k, s in self._sitzungen.items()
                     if s.actor == actor and s.gruppe is None and s.kurs.course_id == kurs.course_id and k != sid]:
             del self._sitzungen[alt]
+        # Offene Pruefungen des Kurses sind weder abgebrochen noch ersetzt: sie bleiben gemerkt.
+        try:
+            self._pruefungen_merken(kurs, actor, _offene_pruefungen(ueberblick))
+        except LearningWeg:
+            pass  # unlesbar: `_frei` meldet es und laesst die Sperre zu
         sitzung = self._sitzungen.get(sid)
         if sitzung is None or sitzung.kurs.course_id != kurs.course_id or sitzung.actor != actor                 or sitzung.gruppe is not None:
             sitzung = self._sitzungen[sid] = _Sitzung(kurs, sid, actor, je_aufgabe=self._ist_je_aufgabe(sid))
@@ -3382,8 +3424,11 @@ class Bruecke:
         raise _Antwort(409, {"code": fehler.code, "meldung": _ablehnungstext(fehler.code),
                              "stand": self._stand(sitzung)})
 
-    def _schon_bestaetigt(self, sitzung: _Sitzung, eintraege: list[dict[str, Any]]) -> NoReturn:
-        raise _Antwort(409, {"code": "schon_bestaetigt", "meldung": SCHON_BESTAETIGT,
+    def _schon_bestaetigt(
+        self, sitzung: _Sitzung, eintraege: list[dict[str, Any]], eintrag: dict[str, Any],
+    ) -> NoReturn:
+        meldung = ANDERSWO_ERLEDIGT if eintrag["status"] == "anderswo_erledigt" else SCHON_BESTAETIGT
+        raise _Antwort(409, {"code": "schon_bestaetigt", "meldung": meldung,
                              "stand": self._stand_aus(sitzung.sid, eintraege, self._abgabestaende(sitzung.sid))})
 
     def _listen_abgeben(self, actor: str, sid_roh: str, body: dict[str, Any]) -> dict[str, Any]:
@@ -3413,7 +3458,7 @@ class Bruecke:
             turn, eintraege = self._liste_lesen(sitzung)
             eintrag = self._eintrag_zu(eintraege, nummer)
             if eintrag["status"] in ERLEDIGT:
-                self._schon_bestaetigt(sitzung, eintraege)
+                self._schon_bestaetigt(sitzung, eintraege, eintrag)
             task = eintrag["task"]
             if task.get("type") not in _FLAECHEN_TYPEN:
                 raise _Antwort(400, {"meldung": KEINE_FLAECHENAUFGABE})
@@ -3567,7 +3612,7 @@ class Bruecke:
         turn, eintraege = self._liste_lesen(sitzung)
         eintrag = self._eintrag_zu(eintraege, nummer)
         if eintrag["status"] in ERLEDIGT:
-            self._schon_bestaetigt(sitzung, eintraege)
+            self._schon_bestaetigt(sitzung, eintraege, eintrag)
         task = eintrag["task"]
         if task.get("type") not in typen:
             raise _Antwort(400, {"meldung": meldung})
@@ -3703,7 +3748,7 @@ class Bruecke:
         vorher, eintraege = self._liste_lesen(sitzung)
         eintrag = self._eintrag_zu(eintraege, nummer)
         if eintrag["status"] in ERLEDIGT:
-            self._schon_bestaetigt(sitzung, eintraege)
+            self._schon_bestaetigt(sitzung, eintraege, eintrag)
         bereiche = [] if sitzung.je_aufgabe else self._bereiche(sitzung, eintraege)
         answer, testlauf = self._code_testlauf(
             sitzung, sid, self._revision_von(vorher), eintrag["task"], answer, attempt_id=eintrag["attempt_id"],

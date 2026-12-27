@@ -15,6 +15,7 @@ const STATUS_TEXT = {
 export const LISTEN_MELDUNGEN = new Set([
   "Diese Aufgabe wird gerade bewertet.",
   "Diese Aufgabe ist schon bestätigt.",
+  "Diese Aufgabe ist anderswo erledigt.",
 ]);
 
 /**

@@ -71,6 +71,7 @@ test("mussAbfragen: auch solange noch eine Abgabe wartet, deren Aufgabe schon an
 test("die beiden neuen Meldungen der Brücke sind bekannt", () => {
   assert.ok(LISTEN_MELDUNGEN.has("Diese Aufgabe wird gerade bewertet."));
   assert.ok(LISTEN_MELDUNGEN.has("Diese Aufgabe ist schon bestätigt."));
+  assert.ok(LISTEN_MELDUNGEN.has("Diese Aufgabe ist anderswo erledigt."));
 });
 
 
@@ -546,6 +547,7 @@ test("offene Seite: wird während des Sicherns der Kurs gewechselt, geht nichts 
 
 for (const [status, meldung, zeigt] of [
   [404, "Ihr Zugang zu diesem Kurs besteht nicht mehr. Öffnen Sie die Kursübersicht.", true],
+  [403, "Ihr Zugang zu diesem Kurs besteht nicht mehr. Öffnen Sie die Kursübersicht.", true],
   [503, "Die Kursübersicht ist gerade nicht erreichbar. Bitte versuchen Sie es gleich noch einmal.", false],
 ]) {
   test(`offene Seite: ${status} auf den Stand ${zeigt ? "zeigt die Meldung und beendet die Abfrage" : "fragt still weiter"}`, async (t) => {

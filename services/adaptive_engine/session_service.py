@@ -729,9 +729,10 @@ class AdaptiveSessionService:
     def ueberblick(
         self, *, course_id: str, actor_id: str, herkunft: Herkunft = "flaeche"
     ) -> dict[str, object]:
-        """Begriffe mit Beherrschung der Person und die aktive Sitzung dieser Herkunft."""
+        """Begriffe mit Beherrschung der Person, die aktive Sitzung dieser Herkunft und alle offenen Pruefungen."""
         course_id = str(UUID(course_id))
         with self._session_factory() as db:
+            offene_pruefungen = self._offene_pruefungen(db, course_id=course_id, actor_id=actor_id)
             revision = self._neueste_revision(db, course_id)
             if revision is None:
                 return {
@@ -739,6 +740,7 @@ class AdaptiveSessionService:
                     "course_revision": None,
                     "begriffe": [],
                     "session": None,
+                    "offene_pruefungen": offene_pruefungen,
                 }
             rows = db.execute(
                 select(AdaptiveConcept, ConceptMastery)
@@ -782,7 +784,32 @@ class AdaptiveSessionService:
             "course_revision": revision,
             "begriffe": begriffe,
             "session": turn.model_dump(mode="json") if turn is not None else None,
+            "offene_pruefungen": offene_pruefungen,
         }
+
+    def _offene_pruefungen(
+        self, db: Session, *, course_id: str, actor_id: str
+    ) -> list[dict[str, str]]:
+        """The person's exams with an open task in the course, started any way and on any revision.
+
+        `session` of the overview never names an exam (`resume`), but the Huelle keeps its AI shut
+        while one is open and has to find those it does not remember, e.g. after a restart.
+        """
+        rows = db.scalars(
+            select(LearningSession)
+            .where(
+                LearningSession.course_id == course_id,
+                LearningSession.actor_id == actor_id,
+                LearningSession.mode == "exam",
+                LearningSession.state == "active",
+            )
+            .order_by(LearningSession.created_at.desc(), LearningSession.id.desc())
+        ).all()
+        return [
+            {"session_id": row.id, "task_id": attempt.item_id}
+            for row in rows
+            if (attempt := self._current_attempt(db, row)) is not None
+        ]
 
     def current(self, session_id: str, *, actor_id: str) -> SessionTurn:
         with self._session_factory() as db:

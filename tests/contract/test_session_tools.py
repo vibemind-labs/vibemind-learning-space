@@ -310,6 +310,13 @@ def test_alter_aufrufer_ohne_herkunft(tmp_path: Path) -> None:
     assert fortgesetzt["result"]["session"]["session_id"] == anpassend
     ueberblick = lesen(LearningToolName.COURSE_OVERVIEW, "learning.course.overview")
     assert ueberblick["result"]["session"]["session_id"] == liste
+    assert ueberblick["result"]["offene_pruefungen"] == []
+    pruefung = starten(mode="exam", blueprint={"item_count": 1})["result"]["session"]
+    ueberblick = lesen(LearningToolName.COURSE_OVERVIEW, "learning.course.overview")
+    assert ueberblick["result"]["session"]["session_id"] == liste
+    assert ueberblick["result"]["offene_pruefungen"] == [
+        {"session_id": pruefung["session_id"], "task_id": pruefung["task"]["id"]}
+    ]
     engine.dispose()
 
 
