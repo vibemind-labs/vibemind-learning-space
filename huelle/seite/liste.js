@@ -1,4 +1,4 @@
-import { FEHLER_TEXTE, meldungFuer, NICHT_LESBAR } from "./aufgabe.js";
+import { FEHLER_TEXTE, istErledigt, meldungFuer, NICHT_LESBAR } from "./aufgabe.js";
 
 // Listenkurs: reine Hilfen für die Kopfzeile „‹ Aufgabe k von n ›“ und die Abgaben im Hintergrund.
 // Der Stand kommt von der Brücke (`GET …/stand`): je Aufgabe {nummer, status, urteil, vorbewertung_id, meldung}.
@@ -8,6 +8,7 @@ const STATUS_TEXT = {
   in_bewertung: "wird bewertet …",
   rueckmeldung: "Rückmeldung da",
   bestaetigt: "erledigt",
+  anderswo_erledigt: "anderswo erledigt",
 };
 
 // Neue feste Meldungen der Brücke im Listenkurs (409 mit code laeuft_schon / schon_bestaetigt).
@@ -39,17 +40,17 @@ export function zusammenfassungSessionId(liste, listeEnde, turn) {
 const nummerVon = (a, i) => (Number.isInteger(a?.nummer) ? a.nummer : i + 1);
 
 /**
- * Erste Nummer nach `ab`, am Ende von vorn, die weder bestätigt ist noch gerade bewertet wird; gibt es keine,
- * die erste nicht bestätigte (Abnahme A2, Befund 3). null, wenn alle bestätigt sind. Wie bruecke._naechste_offene.
+ * Erste Nummer nach `ab`, am Ende von vorn, die weder erledigt ist noch gerade bewertet wird; gibt es keine,
+ * die erste nicht erledigte (Abnahme A2, Befund 3). null, wenn alle erledigt sind. Wie bruecke._naechste_offene.
  */
 export function naechsteOffene(aufgaben, ab) {
   if (!Array.isArray(aufgaben) || aufgaben.length === 0) return null;
   const n = aufgaben.length;
   const start = aufgaben.findIndex((a, i) => nummerVon(a, i) === ab);
-  for (const ueberspringen of [["bestaetigt", "in_bewertung"], ["bestaetigt"]]) {
+  for (const ueberspringen of [(s) => istErledigt(s) || s === "in_bewertung", istErledigt]) {
     for (let schritt = 1; schritt <= n; schritt += 1) {
       const i = (start + schritt + n) % n;
-      if (!ueberspringen.includes(aufgaben[i]?.status)) return nummerVon(aufgaben[i], i);
+      if (!ueberspringen(aufgaben[i]?.status)) return nummerVon(aufgaben[i], i);
     }
   }
   return null;
@@ -72,13 +73,13 @@ export function warteText(wartend) {
  * - `anfrage`: laufende Nummer der Anfrage, die ihn brachte (die eigene Antwort einer Abgabe: Infinity).
  * - `gueltigAb`: Nummer zur letzten Abgabe (gesetzt bei deren Beginn und bei deren Antwort). Eine
  *   Anfrage, die davor begann, kann die Abgabe noch nicht kennen: veraltet.
- * - `sendend`: Nummern, deren Abgabe noch unterwegs ist; sie bleiben „in_bewertung“ (außer bestätigt).
+ * - `sendend`: Nummern, deren Abgabe noch unterwegs ist; sie bleiben „in_bewertung“ (außer erledigt).
  * Liefert {aktuell, wartend, aufgaben} als neue Liste; die Eingabe bleibt unverändert.
  */
 export function standAnnehmen(stand, { anfrage, gueltigAb, sendend }) {
   if (stand?.ablauf !== "liste" || !Array.isArray(stand.aufgaben) || stand.aufgaben.length === 0) return null;
   if (anfrage < gueltigAb) return null;
-  const aufgaben = stand.aufgaben.map((a) => (sendend?.has(a?.nummer) && a.status !== "bestaetigt"
+  const aufgaben = stand.aufgaben.map((a) => (sendend?.has(a?.nummer) && !istErledigt(a.status)
     ? { ...a, status: "in_bewertung", meldung: null }
     : a));
   return { aktuell: stand.aktuell, wartend: stand.wartend, aufgaben };
@@ -192,9 +193,9 @@ export function kursEndeLaden({ vorher, nachher, phase }) {
   return vorher !== "fertig" && nachher === "fertig" && phase !== "ende";
 }
 
-/** Ein nicht gesendeter Antwortentwurf (Typ `code`) sperrt „Kurs abgeben“, solange die Aufgabe nicht bestätigt ist. */
+/** Ein nicht gesendeter Antwortentwurf (Typ `code`) sperrt „Kurs abgeben“, solange die Aufgabe nicht erledigt ist. */
 export function entwurfSperrt({ typ, status, entwurf }) {
-  return typ === "code" && status !== "bestaetigt" && typeof entwurf === "string" && entwurf.trim() !== "";
+  return typ === "code" && !istErledigt(status) && typeof entwurf === "string" && entwurf.trim() !== "";
 }
 
 export const entwurfText = (nummer) =>

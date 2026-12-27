@@ -40,12 +40,16 @@ LISTEN = {"kernpunkte": (6, 300), "sitzt": (5, 200), "wiederholen": (5, 200), "o
 def gelerntdaten(kurs: str, zeilen: Sequence[AufgabeZeile], begriffe: Sequence[tuple[str, str]],
                  notizen: Sequence[tuple[str, str]]) -> dict[str, Any]:
     """Eingabe des Endpunkts `gelernt`: `{kurs, aufgaben: [{nummer, aufgabe, stand, ergebnis, rueckmeldung,
-    fragen: [{frage, antwort}]}], begriffe: [{name, stand}], notizen: [{titel, text}]}`."""
+    fragen: [{frage, antwort}]}], begriffe: [{name, stand}], notizen: [{titel, text}]}`. Anderswo erledigte
+    Aufgaben fehlen: hier gibt es dazu weder Antwort noch Rueckmeldung."""
     aufgaben = []
     for z in zeilen:
         if not isinstance(z.nummer, int) or isinstance(z.nummer, bool) or z.nummer < 1:
             continue
-        stand = STAND[status_von(z)]
+        status = status_von(z)
+        if status == "anderswo":
+            continue
+        stand = STAND[status]
         bearbeitet = stand not in ("offen", "in Arbeit")
         aufgaben.append({
             "nummer": int(z.nummer),

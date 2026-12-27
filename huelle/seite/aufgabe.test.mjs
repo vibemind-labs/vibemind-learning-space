@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { abgabeNummerZulaessig, autoVerbindenFaellig, antwortAus, fokusZiel, formel, klartext, parseZahl } from "./aufgabe.js";
+import { abgabeNummerZulaessig, autoVerbindenFaellig, antwortAus, fokusZiel, formel, istErledigt, klartext, parseZahl } from "./aufgabe.js";
 
 test("single_choice: choice_id", () => {
   assert.deepEqual(antwortAus({ type: "single_choice" }, { auswahl: ["b"] }), { choice_id: "b" });
@@ -541,8 +541,10 @@ test("abgabeNummerZulaessig: Listenkurs nur noch nicht gebuchte Aufgaben", () =>
   const z = { liste: true, aufgaben: [
     { nummer: 1, status: "bestaetigt" }, { nummer: 2, status: "offen" },
     { nummer: 3, status: "rueckmeldung" }, { nummer: 4, status: "in_bewertung" }, { nummer: 5, status: "fehler" },
+    { nummer: 6, status: "anderswo_erledigt" },
   ] };
   assert.equal(abgabeNummerZulaessig(1, z), false);
+  assert.equal(abgabeNummerZulaessig(6, z), false);
   assert.equal(abgabeNummerZulaessig(2, z), true);
   assert.equal(abgabeNummerZulaessig(3, z), true); // Ueberarbeiten: noch nicht mit „Passt“ gebucht
   assert.equal(abgabeNummerZulaessig(4, z), false);
@@ -552,6 +554,12 @@ test("abgabeNummerZulaessig: Listenkurs nur noch nicht gebuchte Aufgaben", () =>
   assert.equal(abgabeNummerZulaessig(2.5, z), false);
   assert.equal(abgabeNummerZulaessig(2, null), false);
   assert.equal(abgabeNummerZulaessig(2, { liste: true }), false);
+});
+
+test("istErledigt: bestätigt oder anderswo erledigt", () => {
+  assert.equal(istErledigt("bestaetigt"), true);
+  assert.equal(istErledigt("anderswo_erledigt"), true);
+  for (const status of ["offen", "in_bewertung", "rueckmeldung", "fehler", undefined, null]) assert.equal(istErledigt(status), false);
 });
 
 test("autoVerbindenFaellig: beide Reihenfolgen, einmal je Laden", () => {

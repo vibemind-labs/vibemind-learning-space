@@ -10,7 +10,7 @@ import pypdf
 
 from spaces.learning.huelle.gelernt import aus_antwort, fingerabdruck, gelerntdaten, hat_stoff
 from spaces.learning.huelle.zusammenfassung import (
-    NICHT_BEARBEITET, AufgabeZeile, Gelernt, Zusammenfassung, als_markdown, als_pdf, status_von,
+    ANDERSWO, NICHT_BEARBEITET, AufgabeZeile, Gelernt, Zusammenfassung, als_markdown, als_pdf, status_von,
 )
 
 ANTWORT = {"grader": "ki_flaeche", "kernpunkte": ["Ein Quick Win hat hohen Nutzen bei geringem Aufwand."],
@@ -54,6 +54,14 @@ def test_hat_stoff_nur_mit_bearbeiteter_aufgabe() -> None:
     assert hat_stoff(gelerntdaten("K", _zeilen(), (), ())) is True
     assert hat_stoff(gelerntdaten("K", _zeilen()[3:], (), ())) is False
     assert hat_stoff(gelerntdaten("K", (), (), ())) is False
+
+
+def test_gelerntdaten_laesst_anderswo_erledigte_weg() -> None:
+    # Hier gibt es dazu weder Antwort noch Rueckmeldung; das Schema der Lernflaeche kennt den Stand nicht.
+    anderswo = AufgabeZeile(6, "Im Player beantwortet.", ANDERSWO, "–", None, begonnen=True)
+    d = gelerntdaten("K", (*_zeilen()[:2], anderswo), (), ())
+    assert [a["nummer"] for a in d["aufgaben"]] == [1, 2]
+    assert hat_stoff(gelerntdaten("K", (anderswo,), (), ())) is False
 
 
 def test_fingerabdruck_folgt_dem_stand() -> None:

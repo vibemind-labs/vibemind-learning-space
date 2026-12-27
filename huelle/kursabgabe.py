@@ -13,6 +13,10 @@ from typing import Any, Literal
 Zustand = Literal["laeuft", "fertig", "fehler"]
 Fall = Literal["fertig", "bewerten", "leer"]
 
+# Listenzustaende, mit denen eine Aufgabe in dieser Liste erledigt ist: hier gebucht oder in einer anderen Sitzung des
+# Kurses geloest („anderswo erledigt“; Learning liefert dann weder Antwort noch Vorbewertung).
+ERLEDIGT: frozenset[str] = frozenset({"bestaetigt", "anderswo_erledigt"})
+
 # Meldung im Stand `fehler`, wenn am Ende des Laufs Aufgaben nicht lesbar waren (feste Texte, `{liste}` aus
 # `nummernliste`). Ein erneuter Lauf mit unveraenderter Aufnahme bucht sie als nicht bearbeitet.
 UNLESBAR_EINE = (
@@ -44,9 +48,10 @@ class KursAbgabeStand:
 
 
 def fall_fuer(status: str, hat_dokument: bool) -> Fall:
-    """Bestaetigt: nichts mehr zu tun. Ohne Dokument (nie bearbeitet): leer buchen, 0 Punkte. Sonst aufnehmen und
-    bewerten, auch eine offene, noch nicht bestaetigte Vorbewertung (die Flaeche kann sich seitdem geaendert haben)."""
-    if status == "bestaetigt":
+    """Bestaetigt oder anderswo erledigt: nichts mehr zu tun. Ohne Dokument (nie bearbeitet): leer buchen, 0 Punkte.
+    Sonst aufnehmen und bewerten, auch eine offene, noch nicht bestaetigte Vorbewertung (die Flaeche kann sich
+    seitdem geaendert haben)."""
+    if status in ERLEDIGT:
         return "fertig"
     if not hat_dokument:
         return "leer"

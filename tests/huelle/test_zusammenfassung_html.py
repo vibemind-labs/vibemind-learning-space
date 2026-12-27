@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import date
 
-from spaces.learning.huelle.zusammenfassung import AufgabeZeile, Gelernt, Kursrueckmeldung, Zusammenfassung
+from spaces.learning.huelle.zusammenfassung import ANDERSWO, AufgabeZeile, Gelernt, Kursrueckmeldung, Zusammenfassung
 from spaces.learning.huelle.zusammenfassung_html import als_html
 
 
@@ -57,6 +57,19 @@ def test_fremder_text_wird_maskiert_und_die_seite_braucht_kein_skript() -> None:
     assert "<script" not in html and "javascript:" not in html
     boese = als_html(_z(), pdf_adresse='x"><script>', bilder={1: ('y" onerror="z', 10)})
     assert "<script" not in boese and 'onerror="z' not in boese
+
+
+def test_anderswo_erledigt_ist_nicht_offen_und_hat_keine_karte() -> None:
+    z = Zusammenfassung("Kurs", date(2026, 11, 21), (
+        AufgabeZeile(1, "Frage 1.", "42", "Richtig.", None, richtig=True, urteil="richtig"),
+        AufgabeZeile(2, "Frage 2.", ANDERSWO, "–", None, begonnen=True),
+    ), ())
+    html = als_html(z, pdf_adresse="p", bilder={})
+    assert "1 von 2 Aufgaben bearbeitet, 1 davon richtig, 1 anderswo erledigt." in html
+    assert '<div class="zahl grau"><b>0</b><span>noch offen</span></div>' in html
+    # In der Tabelle steht es einmal als Stand, nicht noch einmal als Ergebnis.
+    assert '<td>Frage 2.</td><td></td><td><span class="pille grau">Anderswo erledigt</span></td>' in html
+    assert html.count("<article") == 1
 
 
 def test_ohne_gelernt_rueckmeldung_und_notizen_fehlen_die_abschnitte() -> None:

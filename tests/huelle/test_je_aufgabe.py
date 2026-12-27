@@ -21,7 +21,7 @@ from spaces.learning.huelle.zusammenfassung import Kursrueckmeldung
 
 from .test_bruecke import (
     ACTOR, GID, KA, KOPF, KURS, PA, PNG, SID, SID_GA, FakePenEcho, Laeufe, ListenLern, TabMcp, _aufrufe, _bis,
-    _gruppen_bruecke, _karten,
+    _anderswo, _gruppen_bruecke, _karten,
     _ruhig, _stand, _status, _tab_penecho, _ueberblick, _vid, _vor, bauen, gruppen_lern_kennung,
 )
 
@@ -1165,6 +1165,64 @@ def test_kurs_abgeben_bucht_alle_faelle(tmp_path: Path) -> None:
             bruecke.beenden()
 
 
+def _ergebnisse_nur(ll: ListenLern, *nummern: int) -> None:
+    """Learnings Zusammenfassung am Kursende nennt nur die in dieser Liste beantworteten Aufgaben (alle richtig)."""
+    echt = ll.turn
+
+    def turn() -> dict[str, Any]:
+        t = echt()
+        if t["state"] == "completed":
+            t["summary"] = {"attempted": len(nummern), "correct": len(nummern), "score": 1.0,
+                            "results": [{"ordinal": n, "item_id": str(n), "score": 1.0} for n in nummern]}
+        return t
+
+    ll.turn = turn  # type: ignore[method-assign]
+
+
+def test_kurs_abgeben_ueberspringt_anderswo_erledigte(tmp_path: Path) -> None:
+    # 1 bestaetigt, 2 mit Canvas, 3 anderswo erledigt (nie geoeffnet): 3 wird nicht leer mit 0 Punkten gebucht.
+    ll = _neu_lern(3)
+    ll.eintraege[0]["status"], ll.eintraege[0]["vorbewertung"] = "bestaetigt", _vor(vid=_vid(1), gelesen="1")
+    _anderswo(ll, 3)
+    _ergebnisse_nur(ll, 1, 2)
+    client, penecho = _kurs_oeffnen(ll, tmp_path)
+    bruecke = client.app
+    with client:
+        try:
+            assert _kurs_abgeben(client).status_code == 202
+            assert _kursabgabe_vorbei(client) == {"zustand": "fertig", "aktuell": 3, "gesamt": 3, "meldung": None}
+            assert [p["attempt_id"] for p in _buchungen(ll, "learning_task_confirm")] == [_aid(ll, 2)]
+            assert _buchungen(ll, "learning_task_answer") == []
+            assert SID in json.loads((tmp_path / "kursende.json").read_text(encoding="utf-8")).values()
+            (karte,) = _berichtstexte(penecho)
+            assert "2 von 2 richtig" in karte and "2 von 2 Aufgaben richtig." in karte
+            assert "Offen: Aufgabe" not in karte and "Aufgabe 3" not in karte
+            z = bruecke._zusammenfassung_bauen(bruecke._sitzungen[SID], bilder=False)
+            assert [(a.ergebnis, a.richtig) for a in z.aufgaben][2] == ("anderswo erledigt", False)
+        finally:
+            bruecke.beenden()
+
+
+def test_kurs_abgeben_wenn_alles_andere_anderswo_erledigt_ist(tmp_path: Path) -> None:
+    # Die offenen Aufgaben werden nach dem Oeffnen anderswo geloest: nichts zu buchen, Kursende und Bericht trotzdem.
+    ll = _neu_lern(2)
+    _ergebnisse_nur(ll)
+    client, penecho = _kurs_oeffnen(ll, tmp_path)
+    bruecke = client.app
+    with client:
+        try:
+            _anderswo(ll, 1, 2)
+            assert _kurs_abgeben(client).status_code == 202
+            assert _kursabgabe_vorbei(client) == {"zustand": "fertig", "aktuell": 2, "gesamt": 2, "meldung": None}
+            for tool in ("learning_task_preview", "learning_task_confirm", "learning_task_answer"):
+                assert _buchungen(ll, tool) == []
+            assert SID in json.loads((tmp_path / "kursende.json").read_text(encoding="utf-8")).values()
+            (karte,) = _berichtstexte(penecho)
+            assert "Alle Aufgaben sind anderswo erledigt." in karte and "0 von 0" not in karte
+        finally:
+            bruecke.beenden()
+
+
 class HalteAufnahme(JePenEcho):
     """Haelt jede Aufnahme an, bis `frei` gesetzt ist (wie eine belegte Flaeche, nur ohne Fehler)."""
 
@@ -1378,6 +1436,31 @@ def test_kurs_abgeben_unlesbar_geaenderte_aufnahme_wird_bewertet(tmp_path: Path)
                                                                    "attempt_id": _aid(ll, 2)}
             assert _buchungen(ll, "learning_task_answer") == []
             assert _aufnahme(tmp_path, 2).read_bytes() == PNG + b"deutlicher"
+        finally:
+            bruecke.beenden()
+
+
+def test_kurs_abgeben_unlesbar_dann_anderswo_erledigt(tmp_path: Path) -> None:
+    # Aufgaben 1 und 2 unlesbar, 1 wird waehrend des Laufs anderswo geloest: der Text nennt nur noch 2.
+    ll = _neu_lern(3)
+    _unlesbar_bei(ll, {1, 2})
+    client, _ = _kurs_oeffnen(ll, tmp_path)
+    bruecke = client.app
+    echt = ll.lern.antworten["learning_task_preview"]
+
+    def vorbewerten(kw: dict[str, Any]) -> dict[str, Any]:
+        if ll._nummer(kw) == 2:
+            _anderswo(ll, 1)
+        return echt(kw)
+
+    ll.lern.antworten["learning_task_preview"] = vorbewerten
+    with client:
+        try:
+            _zeigen(client, 2)
+            _zeigen(client, 3)
+            assert _kurs_abgeben(client).status_code == 202
+            assert _kursabgabe_vorbei(client) == {"zustand": "fehler", "aktuell": 3, "gesamt": 3, "meldung": UNLESBAR_2}
+            assert [_status(_stand(client), n) for n in (1, 2, 3)] == ["anderswo_erledigt", "rueckmeldung", "bestaetigt"]
         finally:
             bruecke.beenden()
 

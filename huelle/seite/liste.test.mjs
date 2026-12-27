@@ -7,6 +7,7 @@ import {
 
 const b = { status: "bestaetigt" };
 const o = { status: "offen" };
+const x = { status: "anderswo_erledigt" };
 
 test("naechsteOffene: erste nicht bestätigte nach ab, am Ende von vorn", () => {
   assert.equal(naechsteOffene([b, o, b, o], 2), 4);
@@ -28,6 +29,13 @@ test("naechsteOffene: nimmt die Nummern der Einträge, jeder andere Status zähl
   assert.equal(naechsteOffene(null, 1), null);
 });
 
+test("naechsteOffene: anderswo erledigt zählt wie bestätigt", () => {
+  assert.equal(naechsteOffene([b, x, o], 1), 3);
+  assert.equal(naechsteOffene([o, x, { status: "in_bewertung" }], 1), 1);
+  assert.equal(naechsteOffene([{ status: "in_bewertung" }, x, b], 1), 1);
+  assert.equal(naechsteOffene([b, x], 1), null);
+});
+
 test("warteText", () => {
   assert.equal(warteText(0), "");
   assert.equal(warteText(1), "1 Abgabe wird bewertet");
@@ -40,6 +48,7 @@ test("statusText je Status, fehler mit der Meldung", () => {
   assert.equal(statusText("offen"), "offen");
   assert.equal(statusText("in_bewertung"), "wird bewertet …");
   assert.equal(statusText("bestaetigt"), "erledigt");
+  assert.equal(statusText("anderswo_erledigt"), "anderswo erledigt");
   const meldung = "Die Bewertung ist gerade nicht erreichbar. Bitte geben Sie gleich noch einmal ab.";
   assert.equal(statusText("fehler", meldung), meldung);
   assert.equal(statusText("fehler"), "");
@@ -80,6 +89,12 @@ test("standAnnehmen: Nummern, deren Abgabe noch unterwegs ist, bleiben „in_bew
   const neu = standAnnehmen(STAND, { anfrage: 6, gueltigAb: 5, sendend: new Set([2, 3]) });
   assert.deepEqual(neu.aufgaben.map((a) => a.status), ["offen", "in_bewertung", "bestaetigt"]);
   assert.equal(STAND.aufgaben[1].status, "offen"); // die Eingabe bleibt unverändert
+});
+
+test("standAnnehmen: anderswo erledigt wird nicht mit „in_bewertung“ überschrieben", () => {
+  const stand = { ...STAND, aufgaben: [{ nummer: 1, status: "anderswo_erledigt", meldung: null }, STAND.aufgaben[1]] };
+  const neu = standAnnehmen(stand, { anfrage: 6, gueltigAb: 5, sendend: new Set([1, 2]) });
+  assert.deepEqual(neu.aufgaben.map((a) => a.status), ["anderswo_erledigt", "in_bewertung"]);
 });
 
 test("standAnnehmen: kein Listenstand -> null", () => {
@@ -155,6 +170,7 @@ test("entwurfSperrt: nur ungesendeter Code-Entwurf einer unbestätigten Aufgabe"
   assert.equal(entwurfSperrt({ typ: "code", status: "offen", entwurf: "  \n " }), false);
   assert.equal(entwurfSperrt({ typ: "code", status: "offen", entwurf: null }), false);
   assert.equal(entwurfSperrt({ typ: "code", status: "bestaetigt", entwurf: "x" }), false);
+  assert.equal(entwurfSperrt({ typ: "code", status: "anderswo_erledigt", entwurf: "x" }), false);
   assert.equal(entwurfSperrt({ typ: "flaeche", status: "offen", entwurf: "x" }), false);
   assert.equal(entwurfText(3), "Bitte senden Sie zuerst Ihre Antwort zu Aufgabe 3 ab, bevor Sie den Kurs abgeben.");
 });

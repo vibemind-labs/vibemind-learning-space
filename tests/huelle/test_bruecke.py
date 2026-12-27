@@ -2364,6 +2364,10 @@ def test_naechste_offene_nimmt_bewertete_nur_als_letzte_wahl() -> None:
     # Nur noch Aufgaben in Bewertung: dann doch die naechste davon (sonst stuende die Ansicht still).
     assert _naechste_offene(liste("in_bewertung", "bestaetigt", "in_bewertung"), 2) == 3
     assert _naechste_offene(liste("bestaetigt", "bestaetigt"), 1) is None
+    # Anderswo erledigt zaehlt wie bestaetigt.
+    assert _naechste_offene(liste("offen", "anderswo_erledigt", "in_bewertung"), 1) == 1
+    assert _naechste_offene(liste("in_bewertung", "anderswo_erledigt", "bestaetigt"), 1) == 1
+    assert _naechste_offene(liste("bestaetigt", "anderswo_erledigt"), 1) is None
 
 
 def test_passt_waehrend_bewertung() -> None:
@@ -2464,6 +2468,108 @@ def test_passt_letzte_aufgabe_beendet_kurs(tmp_path) -> None:
         (bericht,) = _berichte(penecho)
         bereiche = anordnung([False] * 2)
         assert bericht[4] == (1, 2) and penecho.bericht_rechtecke == [{1: bereiche[0], 2: bereiche[1]}]
+    finally:
+        client.app.beenden()
+
+
+# ---- „anderswo erledigt“: dieselbe Aufgabe in einer anderen Sitzung des Kurses geloest ---------------------------
+
+def _anderswo(ll: ListenLern, *nummern: int) -> None:
+    """Learnings Form: eigener Status, keine Antwort, keine Vorbewertung."""
+    for n in nummern:
+        ll.eintraege[n - 1].update(status="anderswo_erledigt", antwort=None, vorbewertung=None)
+
+
+def _keine_schreibenden_aufrufe(lern: FakeLern) -> bool:
+    return not {"learning_task_preview", "learning_task_confirm", "learning_task_answer"} & set(lern.tools())
+
+
+def test_anderswo_erledigte_aufgabe_wird_uebersprungen() -> None:
+    ll = ListenLern(3)
+    _anderswo(ll, 1)
+    client, penecho, offen = _listen_offen(ll)
+    try:
+        assert offen["nummer"] == 2 and offen["stand"]["aktuell"] == 2
+        assert _status(_stand(client), 1) == "anderswo_erledigt"
+        eintrag = _stand(client)["aufgaben"][0]
+        assert eintrag["urteil"] is None and eintrag["vorbewertung_id"] is None and eintrag["meldung"] is None
+        assert _karten(penecho) == []
+    finally:
+        client.app.beenden()
+
+
+@pytest.mark.parametrize("weg", ["abgeben", "antwort", "waehlen"])
+def test_anderswo_erledigt_nimmt_nichts_mehr_an(weg: str) -> None:
+    ll = ListenLern(3, typ={"abgeben": "numeric", "antwort": "code", "waehlen": "single_choice"}[weg])
+    _anderswo(ll, 1)
+    client, penecho, _ = _listen_offen(ll)
+    try:
+        r = client.post(f"/lernen/api/sitzungen/{SID}/{weg}", json={"nummer": 1, "answer": {"text": "x"}})
+        assert r.status_code == 409 and r.json()["code"] == "schon_bestaetigt"
+        assert _status(r.json()["stand"], 1) == "anderswo_erledigt"
+        assert _keine_schreibenden_aufrufe(ll.lern) and penecho.aufnahme_rechtecke == []
+        assert _status(_stand(client), 1) == "anderswo_erledigt"  # die Nummer blieb nicht belegt
+    finally:
+        client.app.beenden()
+
+
+def test_anderswo_erledigt_geht_vor_bewertung_und_fehler() -> None:
+    ll = ListenLern(3)
+    halt = ll.halten(1)
+    ll.fehler[2] = LearningWeg("weg")
+    client, _, _ = _listen_offen(ll)
+    bruecke = client.app
+    try:
+        for n in (1, 2):
+            assert client.post(f"/lernen/api/sitzungen/{SID}/abgeben", json={"nummer": n}).status_code == 202
+        assert _status(_stand(client), 1) == "in_bewertung"
+        _anderswo(ll, 1)
+        assert _status(_stand(client), 1) == "anderswo_erledigt"
+        ll.fehler[1] = LearningAbgelehnt("already done in another session", "session_state_conflict")
+        halt.set()
+        _bis(lambda: _ruhig(bruecke), 2)
+        assert [_status(_stand(client), n) for n in (1, 2)] == ["anderswo_erledigt", "fehler"]
+        assert _stand(client)["aufgaben"][0]["meldung"] is None
+        _anderswo(ll, 2)
+        stand = _stand(client)
+        assert _status(stand, 2) == "anderswo_erledigt" and stand["aufgaben"][1]["meldung"] is None
+        assert stand["aktuell"] == 3
+    finally:
+        halt.set()
+        bruecke.beenden()
+
+
+def test_passt_beendet_kurs_wenn_der_rest_anderswo_erledigt_ist(tmp_path) -> None:
+    datei = tmp_path / "kursende.json"
+    ll = ListenLern(3)
+    ll.eintraege[1]["vorbewertung"] = _vor(vid=_vid(2))
+    _anderswo(ll, 1, 3)
+    client, penecho, _ = _listen_offen(ll, kursende=datei)
+    try:
+        r = client.post(f"/lernen/api/sitzungen/{SID}/passt", json={"nummer": 2, "vorbewertung_id": _vid(2)})
+        assert r.status_code == 200, r.text
+        body = r.json()
+        assert body["weiter_zu"] is None and body["turn"]["state"] == "completed" and body["aktuell"] == 3
+        assert [a["status"] for a in body["aufgaben"]] == ["anderswo_erledigt", "bestaetigt", "anderswo_erledigt"]
+        assert json.loads(datei.read_text(encoding="utf-8")) == {f"{ACTOR}|{KURS}": SID}
+        assert len(_berichte(penecho)) == 1
+    finally:
+        client.app.beenden()
+
+
+def test_weiter_beendet_kurs_wenn_die_letzte_aufgabe_anderswo_erledigt_wird(tmp_path) -> None:
+    datei = tmp_path / "kursende.json"
+    ll = ListenLern(2)
+    ll.eintraege[0]["status"] = "bestaetigt"
+    client, penecho, _ = _listen_offen(ll, kursende=datei)
+    try:
+        _anderswo(ll, 2)
+        r = client.post(f"/lernen/api/sitzungen/{SID}/weiter")
+        assert r.status_code == 200, r.text
+        assert r.json()["turn"]["state"] == "completed"
+        assert json.loads(datei.read_text(encoding="utf-8")) == {f"{ACTOR}|{KURS}": SID}
+        assert len(_berichte(penecho)) == 1
+        assert client.get(f"/lernen/api/sitzungen/{SID}/zusammenfassung.pdf").status_code == 200
     finally:
         client.app.beenden()
 

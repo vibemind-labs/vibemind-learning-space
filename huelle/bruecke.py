@@ -74,7 +74,7 @@ from .gruppe import (
 )
 from .hintergrund import Spur
 from .katalog import KEIN_ZUGANG_MEHR, UEBERSICHT_WEG, Katalog, KeinZugang, UebersichtWeg
-from .kursabgabe import KursAbgabeStand, fall_fuer, unlesbar_text
+from .kursabgabe import ERLEDIGT, KursAbgabeStand, fall_fuer, unlesbar_text
 from .gelernt import als_eintrag as gelernt_eintrag
 from .gelernt import aus_antwort as gelernt_aus_antwort
 from .gelernt import fingerabdruck as gelernt_fingerabdruck
@@ -389,7 +389,7 @@ def _nummer(turn: dict[str, Any]) -> int:
     return (completed if isinstance(completed, int) and not isinstance(completed, bool) else 0) + 1
 
 
-_LISTEN_STATUS = frozenset({"offen", "bestaetigt"})
+_LISTEN_STATUS = ERLEDIGT | {"offen"}
 
 
 def _listeneintraege(result: dict[str, Any]) -> list[dict[str, Any]]:
@@ -415,11 +415,11 @@ def _listeneintraege(result: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def _naechste_offene(aufgaben: list[dict[str, Any]], ab: int) -> int | None:
-    """Erste Nummer nach `ab`, am Ende von vorn, die weder bestaetigt ist noch gerade bewertet wird; gibt es
-    keine, die erste nicht bestaetigte (wie `liste.js` naechsteOffene, A2 Befund 3)."""
+    """Erste Nummer nach `ab`, am Ende von vorn, die weder erledigt ist (`ERLEDIGT`) noch gerade bewertet wird; gibt
+    es keine, die erste nicht erledigte (wie `liste.js` naechsteOffene, A2 Befund 3)."""
     n = len(aufgaben)
     reihe = [aufgaben[(ab - 1 + schritt) % n] for schritt in range(1, n + 1)]
-    for ueberspringen in (("bestaetigt", "in_bewertung"), ("bestaetigt",)):
+    for ueberspringen in (ERLEDIGT | {"in_bewertung"}, ERLEDIGT):
         for a in reihe:
             if a["status"] not in ueberspringen:
                 return a["nummer"]
@@ -3322,14 +3322,15 @@ class Bruecke:
             self._modellspur.zustand(f"{sid}:abgabe:{nummer}") is not None
 
     def _stand_aus(self, sid: str, eintraege: list[dict[str, Any]], abgaben: dict[int, _Abgabe]) -> dict[str, Any]:
-        """Status je Aufgabe: bestaetigt (Learning) > in_bewertung > fehler (Speicher) > rueckmeldung > offen."""
+        """Status je Aufgabe: bestaetigt, anderswo_erledigt (Learning) > in_bewertung > fehler (Speicher) >
+        rueckmeldung > offen."""
         aufgaben = []
         kartentexte = self._kartentexte_von(sid)
         for e in eintraege:
             nummer, vor, abgabe = e["nummer"], e.get("vorbewertung"), abgaben.get(e["nummer"])
             meldung = None
-            if e["status"] == "bestaetigt":
-                status = "bestaetigt"
+            if e["status"] in ERLEDIGT:
+                status = e["status"]
             elif self._laeuft(sid, nummer, abgabe):
                 status = "in_bewertung"
             elif abgabe is not None and abgabe.status == "fehler":
@@ -3356,7 +3357,7 @@ class Bruecke:
                 nachgelesen = self._kartentexte_von(sid).get(nummer)
                 if nachgelesen is not None:
                     aufgaben[-1]["karte"] = nachgelesen
-        aktuell = next((a["nummer"] for a in aufgaben if a["status"] != "bestaetigt"), aufgaben[-1]["nummer"])
+        aktuell = next((a["nummer"] for a in aufgaben if a["status"] not in ERLEDIGT), aufgaben[-1]["nummer"])
         return {"ablauf": "liste", "aktuell": aktuell, "wartend": self._modellspur.wartend(f"{sid}:abgabe:"),
                 "aufgaben": aufgaben}
 
@@ -3413,7 +3414,7 @@ class Bruecke:
             abgaben = self._abgabestaende(sid)
             turn, eintraege = self._liste_lesen(sitzung)
             eintrag = self._eintrag_zu(eintraege, nummer)
-            if eintrag["status"] == "bestaetigt":
+            if eintrag["status"] in ERLEDIGT:
                 self._schon_bestaetigt(sitzung, eintraege)
             task = eintrag["task"]
             if task.get("type") not in _FLAECHEN_TYPEN:
@@ -3567,7 +3568,7 @@ class Bruecke:
             self._laeuft_schon(sitzung)
         turn, eintraege = self._liste_lesen(sitzung)
         eintrag = self._eintrag_zu(eintraege, nummer)
-        if eintrag["status"] == "bestaetigt":
+        if eintrag["status"] in ERLEDIGT:
             self._schon_bestaetigt(sitzung, eintraege)
         task = eintrag["task"]
         if task.get("type") not in typen:
@@ -3665,7 +3666,7 @@ class Bruecke:
             self._bericht(sitzung, turn, self._listen_rechtecke(sitzung, eintraege, bereiche))
         stand = self._stand_nach_buchung(sitzung, eintraege, nummer)
         self._listen_vormerken(sitzung, turn, stand["aktuell"])
-        gebucht = stand["aufgaben"][nummer - 1]["status"] == "bestaetigt"
+        gebucht = stand["aufgaben"][nummer - 1]["status"] in ERLEDIGT
         weiter_zu = _naechste_offene(stand["aufgaben"], nummer) if gebucht else None
         if sitzung.je_aufgabe:
             if zeigen and weiter_zu is not None:
@@ -3703,7 +3704,7 @@ class Bruecke:
             self._laeuft_schon(sitzung)
         vorher, eintraege = self._liste_lesen(sitzung)
         eintrag = self._eintrag_zu(eintraege, nummer)
-        if eintrag["status"] == "bestaetigt":
+        if eintrag["status"] in ERLEDIGT:
             self._schon_bestaetigt(sitzung, eintraege)
         bereiche = [] if sitzung.je_aufgabe else self._bereiche(sitzung, eintraege)
         answer, testlauf = self._code_testlauf(
@@ -3956,7 +3957,7 @@ class Bruecke:
         """Eine Aufgabe buchen; der neue Turn, oder None, wenn nichts gebucht wurde (schon bestaetigt, anderswo schon
         gebucht oder nicht lesbar).
 
-        - Bestaetigt (`fall_fuer`): nichts.
+        - Bestaetigt oder anderswo erledigt (`fall_fuer`): nichts.
         - Neueste Vorbewertung getippt und lesbar („Falsch gelesen“/„Selbst eintippen“): so bestaetigen, ohne neue
           Aufnahme und ohne neue Bewertung (Learnings Liste traegt `quelle` und `lesbar` der neuesten Vorbewertung).
         - Ohne Dokument (Flaechenaufgabe ohne Canvas, `_ohne_canvas`; Aufgaben der Seitenleiste): leer, 0 Punkte.
@@ -4047,11 +4048,11 @@ class Bruecke:
                 vorgemerkt[1].pop(nummer, None)
 
     def _unlesbar_offen(self, sid: str, lauf: int, eintraege: list[dict[str, Any]]) -> list[int]:
-        """Nummern, die in diesem Lauf nicht lesbar waren und laut Liste noch nicht bestaetigt sind."""
+        """Nummern, die in diesem Lauf nicht lesbar waren und laut Liste noch nicht erledigt sind."""
         with self._kursabgabe_sperre:
             eintrag = self._kursabgabe_vorgemerkt.get(sid)
             nummern = sorted(eintrag[1]) if eintrag is not None and eintrag[0] == lauf else []
-        return [n for n in nummern if n <= len(eintraege) and eintraege[n - 1]["status"] != "bestaetigt"]
+        return [n for n in nummern if n <= len(eintraege) and eintraege[n - 1]["status"] not in ERLEDIGT]
 
     @staticmethod
     def _kursabgabe_meldung(fehler: BaseException) -> str:

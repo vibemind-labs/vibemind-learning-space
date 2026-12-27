@@ -12,6 +12,8 @@ from spaces.learning.huelle.kursabgabe import (
 @pytest.mark.parametrize(("status", "hat_dokument", "fall"), [
     ("bestaetigt", True, "fertig"),
     ("bestaetigt", False, "fertig"),
+    ("anderswo_erledigt", True, "fertig"),
+    ("anderswo_erledigt", False, "fertig"),
     ("offen", False, "leer"),
     ("offen", True, "bewerten"),
 ])

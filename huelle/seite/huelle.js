@@ -3,7 +3,7 @@ import {
   abgabeNummerZulaessig, autoVerbindenFaellig, antwortAus, begriffAnzeige, begriffeZusammenfassen, begriffTitel, bildquelleAus, CODE_SPRACHEN, codeObergrenze, codeOhneFrage, codeVorgabe, codeWuensche, eingabeHinweis, ohneFrageHinweis,
   erlaubnisFrage, erlaubnisStand, laengerAnbieten, laufBilder, ergebnisAus, ergebnisHinweis, fehlerText, laufText,
   flaechenHinweis, FLAECHEN_HINWEIS, formel, klartext, korrekturAntwort, kaertchenAntwort, kaertchenKennung, kaertchenPaar, kaertchenStart, kaertchenTippen, fokusZiel,
-  KAERTCHEN_TYPEN, etiketten, kursErgebnis, kursVorwahl, leistenKnoepfe, leistenText, leistenZustand,
+  istErledigt, KAERTCHEN_TYPEN, etiketten, kursErgebnis, kursVorwahl, leistenKnoepfe, leistenText, leistenZustand,
   meldungFuer,
   nach409, NICHT_LESBAR, leisteSichtbar, ohneLeere, seitenleiste,SICHERN_ALLE_MS, sichernFaellig,speicherAusgang, speichernMitWiederholung, sperrHinweis, SPERR_HINWEIS,
 } from "./aufgabe.js";
@@ -49,6 +49,7 @@ const TEXT = {
   allgemein: "Das hat gerade nicht geklappt. Bitte versuchen Sie es noch einmal.",
   bewertungFehler: "Die Bewertung konnte nicht gespeichert werden. Bitte versuchen Sie es noch einmal.",
   rechnen: "Sie können auf der Fläche rechnen oder zeichnen.",
+  anderswoErledigt: "Diese Aufgabe ist anderswo erledigt.",
   aufFlaeche: "Lösen Sie die Aufgabe auf der Fläche. „Abgeben“ finden Sie oben in der Kopfzeile der Fläche.",
   ueberarbeiten: "Ändern Sie Ihre Antwort auf der Fläche und drücken Sie dann erneut „Abgeben“.",
   nichtZugeordnet: "Das konnte ich nicht zuordnen.",
@@ -440,7 +441,7 @@ function listenFehler(r, anfrage) {
 async function listenAbgeben() {
   const t = z.turn;
   const a = gewaehlteAufgabe();
-  if (!t || !a || a.status === "in_bewertung" || a.status === "bestaetigt") return;
+  if (!t || !a || a.status === "in_bewertung" || istErledigt(a.status)) return;
   const nummer = a.nummer;
   const vorher = { status: a.status, meldung: a.meldung };
   z.hinweis = null;
@@ -579,7 +580,7 @@ async function listenWeiter(bannerBehalten = false) {
   if (r.daten.turn) z.turn = r.daten.turn;
   standAnwenden(r.daten, nr);
   const gewaehlt = gewaehlteAufgabe();
-  if (!gewaehlt || gewaehlt.status === "bestaetigt") z.gewaehlt = r.daten.aktuell ?? z.liste?.aktuell ?? null;
+  if (!gewaehlt || istErledigt(gewaehlt.status)) z.gewaehlt = r.daten.aktuell ?? z.liste?.aktuell ?? null;
   zeigen();
   // Die Brücke zeigt `aktuell`; ist eine andere Aufgabe gewählt, diese ins Bild holen.
   if (z.gewaehlt !== null && z.gewaehlt !== r.daten.aktuell && z.turn?.state === "active") {
@@ -618,7 +619,7 @@ function kaertchenAufgabe() {
 
 function kaertchenGesperrt(task) {
   const gewaehlt = z.liste ? gewaehlteAufgabe() : null;
-  const bewertet = gewaehlt !== null && (gewaehlt.status === "in_bewertung" || gewaehlt.status === "bestaetigt");
+  const bewertet = gewaehlt !== null && (gewaehlt.status === "in_bewertung" || istErledigt(gewaehlt.status));
   return z.busy || bewertet || kaertchenAntwort(task, z.kaertchen?.zustand) === null;
 }
 
@@ -768,10 +769,11 @@ function karteAufgabe() {
     el("button", { type: "button", id: "hinweis", text: "Hinweis", onclick: hinweis }),
   ] : [];
   const sperre = sperrText ? el("p", { class: "hinweistext sperrhinweis", text: sperrText }) : null;
-  if (z.liste && task.type === "code" && gewaehlteAufgabe()?.status === "bestaetigt") {
+  const status = z.liste ? gewaehlteAufgabe()?.status : null;
+  if (task.type === "code" && istErledigt(status)) {
     $("karte").replaceChildren(
       setzeText(el("p", { class: "aufgabe" }), task.prompt, math),
-      el("p", { class: "hinweistext", text: "Diese Aufgabe ist schon bestätigt." }));
+      el("p", { class: "hinweistext", text: status === "anderswo_erledigt" ? TEXT.anderswoErledigt : "Diese Aufgabe ist schon bestätigt." }));
     return;
   }
   if (task.type !== "code") {
@@ -1328,7 +1330,7 @@ function leisteZeigen() {
     : { sichtbar: false, knoepfe: [] };
   leiste.hidden = !zustand.sichtbar;
   if (!zustand.sichtbar) return;
-  const abgebenGesperrt = gewaehlt !== null && (gewaehlt.status === "in_bewertung" || gewaehlt.status === "bestaetigt");
+  const abgebenGesperrt = gewaehlt !== null && (gewaehlt.status === "in_bewertung" || istErledigt(gewaehlt.status));
   const aktion = {
     abgeben: () => void abgeben(),
     passt: () => void passt(),

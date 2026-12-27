@@ -14,15 +14,17 @@ from collections.abc import Mapping
 from html import escape
 
 from .zusammenfassung import (
-    AufgabeZeile, Zusammenfassung, _einzeilig, erster_satz, ki_genutzt, ohne_latex, rueckmeldung_teile, status_von,
+    AufgabeZeile, Zusammenfassung, _einzeilig, erster_satz, ki_genutzt, ohne_latex, rueckmeldung_teile, stand_satz,
+    status_von,
 )
 
 # Status einer Aufgabe: Wort und CSS-Klasse (Farben wie im PDF und in huelle.css).
 STATUS = {
     "richtig": ("Richtig", "gruen"), "teilweise": ("Teilweise richtig", "gelb"), "falsch": ("Noch nicht richtig", "rot"),
     "leer": ("Nicht bearbeitet", "grau"), "arbeit": ("In Arbeit", "blau"), "offen": ("Offen", "grau"),
+    "anderswo": ("Anderswo erledigt", "grau"),
 }
-MIT_KARTE = frozenset(STATUS) - {"offen"}
+MIT_KARTE = frozenset(STATUS) - {"offen", "anderswo"}
 
 STIL = """
 :root { color-scheme: light; }
@@ -82,12 +84,8 @@ def _liste(saetze: tuple[str, ...] | list[str]) -> str:
 
 
 def _kopf(z: Zusammenfassung, zaehler: dict[str, int], pdf_adresse: str) -> list[str]:
-    gesamt = len(z.aufgaben)
     richtig, teilweise = zaehler["richtig"], zaehler["teilweise"]
-    falsch, begonnen = zaehler["falsch"] + zaehler["leer"], zaehler["arbeit"]
-    offen = zaehler["offen"] + begonnen
-    satz = (f"{gesamt - offen} von {gesamt} Aufgaben bearbeitet, {richtig} davon richtig"
-            + (f", {begonnen} weitere begonnen." if begonnen else "."))
+    falsch, offen = zaehler["falsch"] + zaehler["leer"], zaehler["offen"] + zaehler["arbeit"]
     kacheln = "".join(f'<div class="zahl {klasse}"><b>{zahl}</b><span>{wort}</span></div>' for zahl, wort, klasse in (
         (richtig, "richtig", "gruen"), (teilweise, "teilweise richtig", "gelb"),
         (falsch, "noch nicht richtig", "rot"), (offen, "noch offen", "grau")))
@@ -95,7 +93,7 @@ def _kopf(z: Zusammenfassung, zaehler: dict[str, int], pdf_adresse: str) -> list
         '<div class="kopf"><div>', f"<h1>{_x(z.kurs)}</h1>",
         f'<p class="unter">Zusammenfassung vom {z.datum:%d.%m.%Y}</p></div>',
         f'<a class="knopf" href="{escape(pdf_adresse, quote=True)}" download>Als PDF speichern</a></div>',
-        f'<div class="zahlen">{kacheln}</div>', f'<p class="hinweis">{satz}</p>',
+        f'<div class="zahlen">{kacheln}</div>', f'<p class="hinweis">{stand_satz(zaehler)}</p>',
     ]
 
 
@@ -121,7 +119,7 @@ def _tabelle(z: Zusammenfassung) -> list[str]:
     zeilen = []
     for a in z.aufgaben:
         s = status_von(a)
-        ergebnis = "" if s in ("offen", "arbeit") else _x(a.ergebnis)
+        ergebnis = "" if s in ("offen", "arbeit", "anderswo") else _x(a.ergebnis)
         zeilen.append(f"<tr><td>{int(a.nummer)}</td><td>{escape(erster_satz(a.text), quote=True)}</td>"
                       f"<td>{ergebnis}</td><td>{_pille(s)}</td></tr>")
     return ["<h2>Alle Aufgaben</h2>",

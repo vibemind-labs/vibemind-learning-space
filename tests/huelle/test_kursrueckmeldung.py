@@ -7,7 +7,7 @@ from typing import Any
 import pytest
 
 from spaces.learning.huelle.kursrueckmeldung import aus_antwort, aus_zahlen, als_text, rueckmeldungsdaten
-from spaces.learning.huelle.zusammenfassung import AufgabeZeile, Kursrueckmeldung
+from spaces.learning.huelle.zusammenfassung import ANDERSWO, AufgabeZeile, Kursrueckmeldung
 
 MUSTER = "MUSTERLOESUNG-NIE-SENDEN"
 
@@ -57,6 +57,16 @@ def test_aus_antwort_verlangt_ki_flaeche() -> None:
     assert aus_antwort({**gut, "staerken": 3}) is None
     assert aus_antwort({k: v for k, v in gut.items() if k != "naechste_schritte"}) is None
     assert aus_antwort(["kein", "objekt"]) is None  # type: ignore[arg-type]
+
+
+def test_aus_zahlen_nennt_anderswo_erledigte_nicht_offen() -> None:
+    anderswo = {"ergebnis": ANDERSWO, "kernaussage": "–"}
+    k = aus_zahlen([_zeile(1, richtig=True), _zeile(2, **anderswo)])
+    assert k == Kursrueckmeldung("1 von 1 Aufgaben richtig.", "Keine.", "Weiter so.", "zahlen")
+    assert aus_zahlen([_zeile(1), _zeile(2, **anderswo)]).luecken == "Offen: Aufgabe 1."
+    # Keine eigene Aufgabe in dieser Liste: nie „0 von 0“.
+    alle = aus_zahlen([_zeile(1, **anderswo), _zeile(2, **anderswo)])
+    assert alle == Kursrueckmeldung("Alle Aufgaben sind anderswo erledigt.", "Keine.", "Weiter so.", "zahlen")
 
 
 def test_aus_zahlen_texte() -> None:

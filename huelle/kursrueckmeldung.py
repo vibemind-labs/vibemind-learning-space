@@ -12,7 +12,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from .bericht import rein
-from .zusammenfassung import KI_AKTIONEN, AufgabeZeile, Kursrueckmeldung
+from .zusammenfassung import ANDERSWO, KI_AKTIONEN, AufgabeZeile, Kursrueckmeldung, status_von
 
 GRADER = "ki_flaeche"
 KURS_ZEICHEN = 200
@@ -90,11 +90,13 @@ def aus_antwort(wert: Mapping[str, Any] | None) -> Kursrueckmeldung | None:
 
 
 def aus_zahlen(zeilen: Sequence[AufgabeZeile]) -> Kursrueckmeldung:
-    """Rueckfall ohne Flaechen-KI: richtig gezaehlt, die uebrigen Aufgaben als offen genannt."""
-    offen = [z.nummer for z in zeilen if not z.richtig]
-    richtig = len(zeilen) - len(offen)
+    """Rueckfall ohne Flaechen-KI: richtig gezaehlt, die uebrigen Aufgaben als offen genannt. Anderswo erledigte
+    Aufgaben zaehlen nicht mit: hier sind sie weder richtig noch offen."""
+    eigene = [z for z in zeilen if status_von(z) != "anderswo"]
+    offen = [z.nummer for z in eigene if not z.richtig]
+    richtig = len(eigene) - len(offen)
     return Kursrueckmeldung(
-        f"{richtig} von {len(zeilen)} Aufgaben richtig.",
+        f"{richtig} von {len(eigene)} Aufgaben richtig." if eigene or not zeilen else f"Alle Aufgaben sind {ANDERSWO}.",
         f"Offen: Aufgabe {', '.join(str(n) for n in offen)}." if offen else "Keine.",
         "Wiederholen Sie die offenen Aufgaben." if offen else "Weiter so.",
         "zahlen",

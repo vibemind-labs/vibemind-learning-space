@@ -10,6 +10,7 @@ import io
 import logging
 import re
 import textwrap
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import date
 from typing import Any, Literal
@@ -103,10 +104,12 @@ class Gelernt:
 
 
 def status_von(a: AufgabeZeile) -> str:
-    """„richtig“ | „teilweise“ | „falsch“ | „leer“ (gebucht ohne Abgabe) | „arbeit“ (begonnen, noch nichts
-    abgegeben) | „offen“."""
+    """„richtig“ | „teilweise“ | „falsch“ | „leer“ (gebucht ohne Abgabe) | „anderswo“ (in einer anderen Sitzung
+    des Kurses erledigt) | „arbeit“ (begonnen, noch nichts abgegeben) | „offen“."""
     if a.ergebnis == NICHT_BEARBEITET:
         return "leer"
+    if a.ergebnis == ANDERSWO:
+        return "anderswo"
     if a.urteil in ("richtig", "teilweise", "falsch"):
         return a.urteil
     k = _einzeilig(a.kernaussage)
@@ -135,6 +138,16 @@ class Zusammenfassung:
         if k is None:
             return ()
         return (("Stärken", k.staerken), ("Lücken", k.luecken), ("Nächste Schritte", k.naechste_schritte))
+
+
+def stand_satz(zaehler: Mapping[str, int]) -> str:
+    """Satz unter den Zahlen (PDF und Seite) aus der Zahl der Aufgaben je `status_von`. Anderswo erledigte Aufgaben
+    sind weder offen noch hier bearbeitet; sie stehen eigens da."""
+    gesamt, begonnen, anderswo = sum(zaehler.values()), zaehler["arbeit"], zaehler["anderswo"]
+    bearbeitet = gesamt - zaehler["offen"] - begonnen - anderswo
+    return (f"{bearbeitet} von {gesamt} Aufgaben bearbeitet, {zaehler['richtig']} davon richtig"
+            + (f", {anderswo} {ANDERSWO}" if anderswo else "")
+            + (f", {begonnen} weitere begonnen." if begonnen else "."))
 
 
 def kurs_kurz(titel: str) -> str:
@@ -196,6 +209,7 @@ def antwort_klartext(task: dict[str, Any] | None, antwort: object) -> str | None
 
 NICHT_BEARBEITET = "nicht bearbeitet"
 NICHT_BEARBEITET_RUECKMELDUNG = "Nicht bearbeitet – 0 Punkte."
+ANDERSWO = "anderswo erledigt"
 
 
 def nicht_bearbeitet(status: str, vorbewertung: dict[str, Any] | None, antwort: object) -> bool:
@@ -213,10 +227,13 @@ def ergebnis_von(status: str, vorbewertung: dict[str, Any] | None, task: dict[st
                  antwort: object = None) -> str:
     """Das Gelesene der Vorbewertung oder die getippte Antwort als Klartext; sonst „eingetippt“, Handschrift
     ohne Gelesenes (Rubrik) „siehe Bild“, ohne Vorbewertung die gebuchte Antwort oder „eingegeben“/„offen“.
-    Leer gebucht (`nicht_bearbeitet`): „nicht bearbeitet“.
+    Leer gebucht (`nicht_bearbeitet`): „nicht bearbeitet“. In einer anderen Sitzung des Kurses geloest: „anderswo
+    erledigt“ (hier gibt es dazu keine Antwort).
 
     `antwort` ist die gebuchte Antwort einer Aufgabe ohne Vorbewertung (Learning: Listeneintrag `antwort`).
     """
+    if status == "anderswo_erledigt":
+        return ANDERSWO
     if nicht_bearbeitet(status, vorbewertung, antwort):
         return NICHT_BEARBEITET
     if isinstance(vorbewertung, dict):

@@ -13,7 +13,7 @@ from typing import Any
 import pypdf
 
 from spaces.learning.huelle.zusammenfassung import (
-    KERNAUSSAGE_ZEICHEN, NICHT_BEARBEITET, NICHT_BEARBEITET_RUECKMELDUNG, AufgabeZeile, Kursrueckmeldung,
+    ANDERSWO, KERNAUSSAGE_ZEICHEN, NICHT_BEARBEITET, NICHT_BEARBEITET_RUECKMELDUNG, AufgabeZeile, Kursrueckmeldung,
     Zusammenfassung, als_markdown, als_pdf, als_pdf_einfach, begriff_titel, begriffe_zusammenfassen, ergebnis_von, kernaussage,
     kurs_kurz, nicht_bearbeitet, ohne_latex,
 )
@@ -238,6 +238,13 @@ def test_nicht_bearbeitet() -> None:
     assert NICHT_BEARBEITET_RUECKMELDUNG == "Nicht bearbeitet – 0 Punkte."
 
 
+def test_ergebnis_anderswo_erledigt() -> None:
+    zahl = {"type": "numeric", "options": [], "presentation": {}}
+    assert ergebnis_von("anderswo_erledigt", None) == ANDERSWO == "anderswo erledigt"
+    assert ergebnis_von("anderswo_erledigt", None, zahl, None) == ANDERSWO
+    assert not nicht_bearbeitet("anderswo_erledigt", None, None)  # erledigt, nicht „0 Punkte“
+
+
 def test_formeln_als_lesbarer_text() -> None:
     assert ohne_latex("Lösen Sie $x^2 - 4 = 0$.") == "Lösen Sie x² - 4 = 0."
     assert ohne_latex(r"$f(x) = \frac{x^2-1}{x-2}$") == "f(x) = (x²-1)/(x-2)"
@@ -397,6 +404,28 @@ def test_status_von() -> None:
     # Das gebuchte Urteil geht vor dem Wortlaut der Karte.
     assert gesetzt.status_von(a("42", "Noch nicht richtig.", urteil="teilweise")) == "teilweise"
     assert gesetzt.status_von(a("42", "ok", richtig=True)) == "richtig"
+    assert gesetzt.status_von(a(ANDERSWO, "–")) == "anderswo"
+    assert gesetzt.status_von(a(ANDERSWO, "–", begonnen=True)) == "anderswo"  # auch mit KI-Schritten nicht „in Arbeit“
+
+
+def _mit_anderswo() -> Zusammenfassung:
+    return Zusammenfassung("Kurs", date(2026, 11, 9), (
+        AufgabeZeile(1, "Frage 1.", "42", "Richtig. Gut gemacht.", None, richtig=True, urteil="richtig"),
+        AufgabeZeile(2, "Frage 2.", ANDERSWO, "–", None, begonnen=True),
+    ), ())
+
+
+def test_gesetztes_pdf_anderswo_erledigt_ist_nicht_offen_und_hat_keine_karte() -> None:
+    text = _alles(als_pdf(_mit_anderswo()))
+    assert "1 von 2 Aufgaben bearbeitet, 1 davon richtig, 1 anderswo erledigt." in text
+    assert "0 noch offen" in text and "Anderswo erledigt" in text
+    karten = text[text.index("Ihre bearbeiteten Aufgaben"):]
+    assert "Aufgabe 1" in karten and "Aufgabe 2" not in karten
+
+
+def test_textfassung_und_einfaches_pdf_nennen_anderswo_erledigt() -> None:
+    assert "## Aufgabe 2\nAufgabe: Frage 2.\nErgebnis: anderswo erledigt\nRückmeldung: –\n" in als_markdown(_mit_anderswo())
+    assert "Aufgabe 2: anderswo erledigt" in " ".join(_text(als_pdf_einfach(_mit_anderswo()))[0].split())
 
 
 def test_erster_satz_endet_am_satzende() -> None:

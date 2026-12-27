@@ -32,7 +32,8 @@ from reportlab.platypus import (
 )
 
 from .zusammenfassung import (
-    AufgabeZeile, Zusammenfassung, _einzeilig, erster_satz, ki_genutzt, ohne_latex, rueckmeldung_teile, status_von,
+    AufgabeZeile, Zusammenfassung, _einzeilig, erster_satz, ki_genutzt, ohne_latex, rueckmeldung_teile, stand_satz,
+    status_von,
 )
 
 # Farben der Huelle (huelle.css), damit Seite und PDF zusammengehoeren.
@@ -64,9 +65,10 @@ STATUS = {
     "leer": ("Nicht bearbeitet", OFFEN, OFFEN_HELL),
     "arbeit": ("In Arbeit", BLAU, BLAU_HELL),
     "offen": ("Offen", OFFEN, OFFEN_HELL),
+    "anderswo": ("Anderswo erledigt", OFFEN, OFFEN_HELL),
 }
-# Diese Aufgaben stehen ausfuehrlich als Karte da; „offen“ nur als Zeile der Tabelle.
-MIT_KARTE = frozenset(STATUS) - {"offen"}
+# Diese Aufgaben stehen ausfuehrlich als Karte da; „offen“ und „anderswo“ nur als Zeile der Tabelle.
+MIT_KARTE = frozenset(STATUS) - {"offen", "anderswo"}
 
 
 def _schriften() -> None:
@@ -200,8 +202,7 @@ def _kachel(zahl: int, wort: str, farbe: Any, flaeche: Any, breite: float) -> Ta
 def _kopfblock(z: Zusammenfassung, zaehler: dict[str, int]) -> list[Any]:
     gesamt = len(z.aufgaben)
     richtig, teilweise = zaehler["richtig"], zaehler["teilweise"]
-    falsch, begonnen = zaehler["falsch"] + zaehler["leer"], zaehler["arbeit"]
-    offen = zaehler["offen"] + begonnen
+    falsch, offen = zaehler["falsch"] + zaehler["leer"], zaehler["offen"] + zaehler["arbeit"]
     luecke = 4 * mm
     breite = (BREITE - 3 * luecke) / 4
     kacheln = Table([[
@@ -213,7 +214,6 @@ def _kopfblock(z: Zusammenfassung, zaehler: dict[str, int]) -> list[Any]:
     kacheln.setStyle(TableStyle([("LEFTPADDING", (0, 0), (-1, -1), 0), ("RIGHTPADDING", (0, 0), (-1, -1), 0),
                                  ("TOPPADDING", (0, 0), (-1, -1), 0), ("BOTTOMPADDING", (0, 0), (-1, -1), 0)]))
     anteile = [(n / gesamt, f) for n, f in ((richtig, GRUEN), (teilweise, GELB), (falsch, ROT))] if gesamt else []
-    bearbeitet = gesamt - offen
     return [
         Paragraph(_x(z.kurs), TITEL),
         Spacer(1, 2 * mm),
@@ -223,8 +223,7 @@ def _kopfblock(z: Zusammenfassung, zaehler: dict[str, int]) -> list[Any]:
         Spacer(1, 4 * mm),
         _Balken(anteile, BREITE),
         Spacer(1, 2 * mm),
-        Paragraph(f"{bearbeitet} von {gesamt} Aufgaben bearbeitet, {richtig} davon richtig"
-                  + (f", {begonnen} weitere begonnen." if begonnen else "."), KLEIN),
+        Paragraph(stand_satz(zaehler), KLEIN),
         Spacer(1, 7 * mm),
     ]
 
@@ -234,7 +233,7 @@ def _tabelle(z: Zusammenfassung) -> list[Any]:
     zeilen: list[list[Any]] = [kopf]
     for a in z.aufgaben:
         s = status_von(a)
-        ergebnis = "" if s in ("offen", "arbeit") else _x(a.ergebnis)
+        ergebnis = "" if s in ("offen", "arbeit", "anderswo") else _x(a.ergebnis)
         zeilen.append([Paragraph(str(a.nummer), ZELLE), Paragraph(escape(erster_satz(a.text)), ZELLE),
                        Paragraph(ergebnis, ZELLE), _Pille(s)])
     spalten = [9 * mm, BREITE - 9 * mm - 50 * mm - 36 * mm, 50 * mm, 36 * mm]

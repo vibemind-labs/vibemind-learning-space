@@ -693,16 +693,21 @@ export function fehlerText(r) {
   return { text: meldungFuer(r?.daten), veraltet: false };
 }
 
+/** Ist eine Listenaufgabe erledigt: hier gebucht oder in einer anderen Sitzung des Kurses gelöst? Wie kursabgabe.ERLEDIGT. */
+export function istErledigt(status) {
+  return status === "bestaetigt" || status === "anderswo_erledigt";
+}
+
 /**
  * Darf die Aufgabe `nummer` jetzt aus der Flaeche heraus abgegeben werden? `zustand` kommt aus der Seite:
  * anpassender Kurs `{liste: false, aktuell}` (nur die aktuelle Aufgabe), Listenkurs `{liste: true, aufgaben:
- * [{nummer, status}]}` (nur Aufgaben, die weder bewertet werden noch mit „Passt“ gebucht sind).
+ * [{nummer, status}]}` (nur Aufgaben, die weder bewertet werden noch erledigt sind).
  */
 export function abgabeNummerZulaessig(nummer, zustand) {
   if (!Number.isInteger(nummer) || nummer < 1 || !zustand || typeof zustand !== "object") return false;
   if (!zustand.liste) return zustand.aktuell === nummer;
   const a = Array.isArray(zustand.aufgaben) ? zustand.aufgaben.find((x) => x?.nummer === nummer) : null;
-  return !!a && a.status !== "in_bewertung" && a.status !== "bestaetigt";
+  return !!a && a.status !== "in_bewertung" && !istErledigt(a.status);
 }
 
 /** Soll die Seite die Flaeche jetzt von selbst verbinden? Einmal je Laden, wenn PenEcho bereit ist und der Hinweis „nicht verbunden“ steht. */
