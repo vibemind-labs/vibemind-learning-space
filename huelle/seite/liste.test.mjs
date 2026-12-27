@@ -353,9 +353,19 @@ class Knoten {
 }
 
 /** Lädt huelle.js frisch; `bruecke(methode, pfad)` liefert [status, daten]. Die Abfrage läuft alle paar ms statt 2 s. */
-async function seiteLaden(t, bruecke, { suche = "" } = {}) {
+async function seiteLaden(t, bruecke, { suche = "", sichern = null } = {}) {
   const knoten = {};
   const rufe = [];
+  if (sichern) { // eine Fläche, die auf „huelle-speichern“ mit `sichern()` antwortet (null: gar nicht)
+    const kind = { postMessage: ({ typ, id }) => {
+      if (typ !== "huelle-speichern") return;
+      rufe.push("SICHERN");
+      const antwort = sichern();
+      if (antwort) for (const f of [...hoerer]) f({ source: kind, origin: "http://flaeche.test", data: { typ: "huelle-gespeichert", id, ...antwort } });
+    } };
+    knoten.rahmen = Object.assign(new Knoten(), { src: "http://flaeche.test/", contentWindow: kind });
+  }
+  const hoerer = new Set();
   let zu = false; // nach dem Test antwortet nichts mehr: die Abfrage dieser Seite läuft nicht in den nächsten hinein
   const echt = globalThis.setTimeout;
   const speicher = { getItem: () => null, setItem() {}, removeItem() {} };
@@ -364,7 +374,10 @@ async function seiteLaden(t, bruecke, { suche = "" } = {}) {
       getElementById: (id) => (knoten[id] ??= new Knoten()), createElement: () => new Knoten(), body: new Knoten(),
       querySelector: () => null, querySelectorAll: () => [], addEventListener() {}, visibilityState: "visible",
     },
-    window: { localStorage: speicher, sessionStorage: speicher, addEventListener() {}, confirm: () => true },
+    window: {
+      localStorage: speicher, sessionStorage: speicher, confirm: () => true,
+      addEventListener: (art, f) => { if (art === "message") hoerer.add(f); }, removeEventListener: (art, f) => hoerer.delete(f),
+    },
     location: { search: suche, origin: "http://localhost", href: `http://localhost/lernen/${suche}` },
     sessionStorage: speicher,
     setInterval: () => 0,
@@ -470,5 +483,63 @@ test("offene Seite: solange noch eine Aufgabe offen ist, bleibt sie in der Aufga
     stand: () => listenStand(["anderswo_erledigt", "offen"]), weiter: () => [500, {}],
   }));
   await s.ruhe();
+  assert.equal(s.weiter(), 0);
+});
+
+for (const [art, sichern] of [
+  ["gelungen", () => ({ ok: true })], ["abgelehnt", () => ({ ok: false, code: "fehler", grund: "x" })], ["ohne Antwort", () => null],
+]) {
+  test(`offene Seite: vor dem Wechsel zum Kursende wird die Fläche gesichert (${art})`, async (t) => {
+    const s = await seiteLaden(t, listenBruecke({
+      stand: () => listenStand(FERTIG),
+      weiter: () => [200, { turn: ENDE, ...listenStand(FERTIG), nummer: 2, flaeche: true }],
+    }), { sichern });
+    await s.ruhe(150);
+    assert.equal(s.weiter(), 1);
+    const vorWeiter = s.rufe.slice(0, s.rufe.findIndex((r) => r.endsWith("/weiter")));
+    assert.equal(vorWeiter.filter((r) => r === "SICHERN").length, 1);
+    assert.ok(vorWeiter.indexOf("SICHERN") > vorWeiter.findIndex((r) => r.endsWith("/stand")), "erst, als nichts mehr offen war");
+    assert.match(s.knoten.karte.textContent, /Kurs abgeschlossen/);
+  });
+}
+
+for (const [art, ausfall] of [["502", () => [502, { meldung: "x" }]], ["ohne Antwort", () => { throw new TypeError("weg"); }]]) {
+  test(`offene Seite: nach einem Ausfall (${art}) holt ein späterer Stand das Kursende`, async (t) => {
+    let versuche = 0;
+    const s = await seiteLaden(t, listenBruecke({
+      stand: () => listenStand(FERTIG, { wartend: 1 }),
+      weiter: () => { versuche += 1; return versuche < 3 ? ausfall() : [200, { turn: ENDE, ...listenStand(FERTIG), nummer: 2, flaeche: true }]; },
+    }));
+    await s.ruhe(200);
+    assert.equal(s.weiter(), 3);
+    assert.match(s.knoten.karte.textContent, /Kurs abgeschlossen/);
+  });
+}
+
+test("offene Seite: bei dauerndem Ausfall höchstens ein Versuch je Stand, ohne neuen Stand keiner mehr", async (t) => {
+  let abfragen = 0;
+  // Auch ein Stand in der Fehlerantwort selbst löst nichts aus. Nach fünf Abfragen wartet nichts mehr: die Abfrage endet.
+  const s = await seiteLaden(t, listenBruecke({
+    stand: () => { abfragen += 1; return listenStand(FERTIG, { wartend: abfragen < 5 ? 1 : 0 }); },
+    weiter: () => [503, { meldung: "x", stand: listenStand(FERTIG) }],
+  }));
+  await s.ruhe(250);
+  const bisher = s.weiter();
+  assert.ok(bisher >= 2 && bisher <= abfragen, `${bisher} Versuche bei ${abfragen} Abfragen`);
+  await s.ruhe(100);
+  assert.equal(s.weiter(), bisher);
+});
+
+test("offene Seite: wird während des Sicherns der Kurs gewechselt, geht nichts mehr zum Kursende", async (t) => {
+  let geoeffnet = 0;
+  const kurs = listenBruecke({ stand: () => listenStand(FERTIG), weiter: () => [200, { turn: ENDE, ...listenStand(FERTIG) }] });
+  const s = await seiteLaden(t, (methode, pfad) => {
+    const [status, daten] = kurs(methode, pfad);
+    if (!pfad.endsWith("/oeffnen")) return [status, daten];
+    geoeffnet += 1;
+    return [status, geoeffnet === 1 ? daten : { ...daten, stand: listenStand(["offen", "offen"]) }];
+  }, { sichern: () => { if (geoeffnet === 1) s.knoten.kurs.hoerer.change(); return null; } });
+  await s.ruhe(150);
+  assert.equal(geoeffnet, 2);
   assert.equal(s.weiter(), 0);
 });

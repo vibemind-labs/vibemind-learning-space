@@ -272,12 +272,26 @@ function standAnwenden(stand, anfrage) {
   return true;
 }
 
+const endeFaellig = () => !z.busy && !z.kursAbgebenBusy
+  && listeFertig({ aufgaben: z.liste?.aufgaben, turnState: z.turn?.state, phase: z.phase, kursabgabe: z.kursabgabe });
+
 // Die letzten Aufgaben wurden anderswo erledigt (`listeFertig`): die Seite geht selbst zum Kursende. Nur ein Versuch;
-// nach einer Ablehnung erst wieder bei der nächsten Aufgabenwahl, sonst liefe er mit jeder Abfrage im Kreis.
+// nach einer Ablehnung (4xx) erst wieder bei der nächsten Aufgabenwahl, sonst liefe er mit jeder Abfrage im Kreis.
 function endePruefen() {
-  if (z.busy || z.kursAbgebenBusy || z.endeVersucht) return;
-  if (!listeFertig({ aufgaben: z.liste?.aufgaben, turnState: z.turn?.state, phase: z.phase, kursabgabe: z.kursabgabe })) return;
-  void listenWeiter(true);
+  if (!z.endeVersucht && endeFaellig()) void vonSelbstZumEnde();
+}
+
+async function vonSelbstZumEnde() {
+  z.endeVersucht = true; // gilt schon während des Sicherns
+  const token = z.token;
+  // Wie bei der Aufgabenwahl: erst das Canvas sichern, das vorn ist. Höchstens kurz warten, auch ohne Erfolg weiter.
+  await Promise.race([speichern(false), pause(BEWERTET_NACH_MS)]);
+  if (token !== z.token) return; // inzwischen anderer Kurs
+  if (!endeFaellig()) { z.endeVersucht = false; return; } // etwas anderes läuft; sein Stand prüft wieder
+  const status = await listenWeiter(true);
+  // Ausfall (5xx, keine Antwort): der nächste Stand darf es wieder versuchen. Erst hier zurückgesetzt, damit ein
+  // Stand in der Fehlerantwort selbst nichts auslöst.
+  if (token === z.token && (status === 0 || status >= 500)) z.endeVersucht = false;
 }
 
 // `je_aufgabe`, `dokumente` und `kursabgabe` aus `/stand` und `/oeffnen`; fehlt ein Feld, bleibt der bisherige Wert.
@@ -573,20 +587,21 @@ async function listenAntworten(antwort, erlaubt = []) {
 
 /**
  * „Weiter“ im Listenkurs (auch nach einem 409 mit Turn): Stand neu laden, die Brücke holt `aktuell` ins
- * Bild. Die gewählte Aufgabe bleibt, wenn es sie noch offen gibt; sonst `aktuell`.
+ * Bild. Die gewählte Aufgabe bleibt, wenn es sie noch offen gibt; sonst `aktuell`. Liefert den HTTP-Status
+ * (0 ohne Antwort; undefined, wenn der Kurs inzwischen gewechselt hat).
  */
 async function listenWeiter(bannerBehalten = false) {
   const t = z.turn;
-  if (!t) return;
+  if (!t) return undefined;
   z.endeVersucht = true;
   sperren(true);
   if (bannerBehalten !== true) banner("");
   const token = z.token;
   const nr = neueAnfrage();
   const r = await api("POST", `/sitzungen/${t.session_id}/weiter`);
-  if (token !== z.token) return;
+  if (token !== z.token) return undefined;
   sperren(false);
-  if (!r.ok) { listenFehler(r, nr); return; }
+  if (!r.ok) { listenFehler(r, nr); return r.status; }
   dokumenteUebernehmen(r.daten);
   z.rueckmeldung = null;
   z.phase = "aufgabe";
@@ -602,6 +617,7 @@ async function listenWeiter(bannerBehalten = false) {
       .then((gezeigt) => { if (gezeigt.ok && token === z.token) dokumenteUebernehmen(gezeigt.daten); });
   }
   void speichern(false);
+  return r.status;
 }
 
 // ---- Karte -----------------------------------------------------------------------------------
