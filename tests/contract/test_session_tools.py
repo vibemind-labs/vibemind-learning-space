@@ -850,3 +850,38 @@ def test_answer_nimmt_einen_testlauf_als_eigenes_feld(tmp_path: Path) -> None:
     stimmig = antworten(aufgaben[0]["attempt_id"], {"bestanden": 1, "gesamt": 1, "fehlgeschlagen": []})
     assert stimmig["state"] == "completed", stimmig
     engine.dispose()
+
+
+def test_anderswo_erledigte_aufgabe_ist_ein_zustandskonflikt(tmp_path: Path) -> None:
+    # The Huelle treats `session_state_conflict` as "already handed in"; no other code may arrive.
+    engine, dispatcher, course_id, factory = _liste_dispatcher(tmp_path)
+    turn = _liste_starten(dispatcher, course_id)
+    eintrag = next(
+        e for e in _task_list(dispatcher, turn["session_id"])["result"]["aufgaben"]
+        if e["task"]["prompt"] == "Frage 2?"
+    )
+    ziel = {"attempt_id": eintrag["attempt_id"]}
+    vor = _preview(dispatcher, turn, {"answer": {"choice_id": "a"}, **ziel})["result"]["vorbewertung"]
+    AdaptiveSessionService(factory).record_sequence_answer(
+        actor_id="student-mcp", course_id=course_id, activity_id="activity-2", selected=["a"]
+    )
+
+    def rufen(name: str, event_type: str, payload: dict[str, object]) -> dict:
+        return _call(dispatcher, name, _event(
+            event_type, session_id=turn["session_id"], expected_revision=turn["session_revision"],
+            idempotency_key=f"{name}-{uuid4()}", payload={**payload, **ziel},
+        ))
+
+    for antwort in (
+        rufen("learning_task_answer", "learning.task.answer", {"answer": {"choice_id": "a"}}),
+        rufen("learning_task_preview", "learning.task.preview", {"answer": {"choice_id": "a"}}),
+        rufen("learning_task_confirm", "learning.task.confirm", {"vorbewertung_id": vor["id"]}),
+    ):
+        assert antwort["state"] == "rejected", antwort
+        assert antwort["error"]["code"] == "session_state_conflict"
+    nach = _task_list(dispatcher, turn["session_id"])["result"]["aufgaben"]
+    erledigt = next(e for e in nach if e["attempt_id"] == eintrag["attempt_id"])
+    assert (erledigt["status"], erledigt["antwort"], erledigt["vorbewertung"]) == (
+        "anderswo_erledigt", None, None,
+    )
+    engine.dispose()

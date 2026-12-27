@@ -81,6 +81,9 @@ _TESTS_DECKEL = RICHTIG_AB_RUBRIK - 0.01
 # evaluator_versions["mastery"] of an accepted answer that does not count: the same task was
 # already counted and is not due again. The table is append-only, so it is set on insert.
 _SCHON_GEZAEHLT = "already_counted"
+# From this score an answer is booked as successful (review date, misconceptions) and does the
+# same task in the person's other open lists.
+_GELUNGEN_AB = 0.65
 
 
 # The way a session was started from; every way resumes only its own sessions.
@@ -327,7 +330,9 @@ class ListenEintrag(BaseModel):
     attempt_id: str
     nummer: int = Field(ge=1)
     task: PublicTask
-    status: Literal["offen", "bestaetigt"]
+    # "anderswo_erledigt": solved in another practice session meanwhile; takes no answer any more
+    # and carries neither `antwort` nor `vorbewertung`.
+    status: Literal["offen", "bestaetigt", "anderswo_erledigt"]
     # Open task: the newest preview. Booked task: the preview that was booked (the best try).
     vorbewertung: Vorbewertung | None
     # The booked answer of a task answered without a preview (otherwise the preview tells it).
@@ -482,8 +487,9 @@ class AdaptiveSessionService:
         """The person's newest active TRAINING session of this way in the course, of any revision.
 
         A new course revision must not orphan a running practice session, and exam sessions are
-        never resumed. Sessions of another way stay with that way. `course_revision` is still
-        accepted (callers send it) but does not filter.
+        never resumed. Sessions of another way stay with that way. A list without an open task
+        (the rest was done elsewhere) is over and skipped. `course_revision` is still accepted
+        (callers send it) but does not filter.
         """
         del course_revision
         course_id = str(UUID(course_id))
@@ -498,8 +504,13 @@ class AdaptiveSessionService:
                 )
                 .order_by(LearningSession.created_at.desc(), LearningSession.id.desc())
             ).all()
-            row = next((r for r in rows if herkunft_von(r) == herkunft), None)
-            return self._with_readback(self._turn(db, row)) if row is not None else None
+            for row in rows:
+                if herkunft_von(row) != herkunft:
+                    continue
+                turn = self._turn(db, row)
+                if turn.state == "active":
+                    return self._with_readback(turn)
+            return None
 
     def neueste_revision(self, course_id: str) -> int | None:
         """The course revision a new session would start on; None without approved items."""
@@ -625,14 +636,15 @@ class AdaptiveSessionService:
         """Concept key -> mastery the learner's open previews would lead to, were they booked.
 
         Counts the newest preview of every unbooked attempt in the learner's active sessions of
-        the course, if it is readable and accepted and its booking would count (`_zaehlt`; the
-        same task open in two sessions counts once). Nothing is written: a preview only counts
-        once the learner confirms it. `stand`: key -> (concept id, booked state) of `revision`.
+        the course, if it is readable and accepted, can still be booked (`_anderswo_erledigt`) and
+        would count (`_zaehlt`; the same task open in two sessions counts once). Nothing is
+        written: a preview only counts once the learner confirms it.
+        `stand`: key -> (concept id, booked state) of `revision`.
         """
         werte = {key: state or MasteryState() for key, (_, state) in stand.items()}
         ids = {concept_id: key for key, (concept_id, _) in stand.items()}
         versuche = db.execute(
-            select(LearningAttempt, AdaptiveItem.activity_id)
+            select(LearningAttempt, AdaptiveItem.activity_id, LearningSession)
             .join(LearningSession, LearningSession.id == LearningAttempt.session_id)
             .join(AdaptiveItem, AdaptiveItem.id == LearningAttempt.item_id)
             .where(
@@ -647,8 +659,9 @@ class AdaptiveSessionService:
         ).all()
         betroffen: set[str] = set()
         aufgaben: set[str] = set()
+        anderswo: dict[str, frozenset[str]] = {}  # per session
         now = self._aware_now()
-        for attempt, aufgabe in versuche:
+        for attempt, aufgabe, sitzung in versuche:
             neueste = db.scalars(
                 select(LearningVorbewertung)
                 .where(LearningVorbewertung.attempt_id == attempt.id)
@@ -662,6 +675,10 @@ class AdaptiveSessionService:
                 or neueste.score is None
                 or neueste.confidence is None
             ):
+                continue
+            if sitzung.id not in anderswo:
+                anderswo[sitzung.id] = self._anderswo_erledigt(db, sitzung)
+            if attempt.id in anderswo[sitzung.id]:
                 continue
             if aufgabe in aufgaben or not self._zaehlt(db, actor_id=actor_id, attempt=attempt, now=now):
                 continue
@@ -792,6 +809,7 @@ class AdaptiveSessionService:
                     .where(LearningAttempt.session_id == row.id)
                 ).all()
             }
+            anderswo = self._anderswo_erledigt(db, row)
             eintraege: list[ListenEintrag] = []
             for attempt in versuche:
                 item = db.get(AdaptiveItem, attempt.item_id)
@@ -814,9 +832,17 @@ class AdaptiveSessionService:
                         attempt_id=attempt.id,
                         nummer=attempt.ordinal,
                         task=self._public_task(item, row.id),
-                        status="bestaetigt" if attempt.id in gebucht else "offen",
+                        status=(
+                            "bestaetigt"
+                            if attempt.id in gebucht
+                            else "anderswo_erledigt"
+                            if attempt.id in anderswo
+                            else "offen"
+                        ),
                         vorbewertung=(
-                            self._vorbewertung_aus(neueste, item) if neueste is not None else None
+                            self._vorbewertung_aus(neueste, item)
+                            if neueste is not None and attempt.id not in anderswo
+                            else None
                         ),
                         antwort=(
                             dict(gebuchte_antwort)
@@ -1116,7 +1142,7 @@ class AdaptiveSessionService:
             if liste:
                 attempt = self._listen_versuch(db, row, attempt_id)
             else:
-                attempt = self._current_attempt(db, row.id)
+                attempt = self._current_attempt(db, row)
             if (
                 attempt is None
                 or stored.attempt_id != attempt.id
@@ -1124,6 +1150,7 @@ class AdaptiveSessionService:
                 or self._answered(db, attempt.id)
             ):
                 raise PersistenceConflict("vorbewertung not current")
+            self._assert_nicht_anderswo(db, row, attempt)
             if not stored.lesbar:
                 raise ValueError("vorbewertung is not readable")
             item = db.get(AdaptiveItem, attempt.item_id)
@@ -1184,13 +1211,14 @@ class AdaptiveSessionService:
         else:
             if row.revision != expected_revision:
                 raise PersistenceConflict("adaptive session revision conflict")
-            attempt = self._current_attempt(db, row.id)
+            attempt = self._current_attempt(db, row)
             if attempt is not None and attempt_id is not None and attempt_id != attempt.id:
                 raise PersistenceConflict("vorbewertung not current")
         if attempt is None:
             raise PersistenceConflict("adaptive session has no current task")
         if self._answered(db, attempt.id):
             raise PersistenceConflict("adaptive task was already answered")
+        self._assert_nicht_anderswo(db, row, attempt)
         item = db.get(AdaptiveItem, attempt.item_id)
         if item is None:
             raise LookupError("adaptive item is unavailable")
@@ -1220,9 +1248,10 @@ class AdaptiveSessionService:
         row.updated_at = now
         total = self._total(row)
         if row.ablauf == "liste":
-            # Every attempt exists already: the list ends with the last unanswered one.
+            # Every attempt exists already: the list ends with the last open one. A task done
+            # elsewhere after this is not seen here; `_turn` then ends the list when it is read.
             db.flush()
-            if self._offene_versuche(db, row.id) == 0:
+            if not self._offene_versuche(db, row, self._anderswo_erledigt(db, row)):
                 row.state = "completed"
                 row.completed_at = now
         elif attempt.ordinal >= total:
@@ -1330,7 +1359,7 @@ class AdaptiveSessionService:
             assert row is not None
             if row.mode == "exam":
                 raise PermissionError("exam sessions do not expose hints")
-            attempt = self._current_attempt(db, row.id)
+            attempt = self._current_attempt(db, row)
             item = db.get(AdaptiveItem, attempt.item_id) if attempt else None
             hints = item.scoring_config.get("hints", []) if item is not None else []
             if not isinstance(hints, list) or not hints or not isinstance(hints[0], str):
@@ -1502,7 +1531,7 @@ class AdaptiveSessionService:
                 actor_id=session_row.actor_id,
                 attempt=attempt,
                 evaluation=human,
-                successful=final >= 0.65,
+                successful=final >= _GELUNGEN_AB,
                 now=now,
             )
             review.status = "resolved"
@@ -1534,7 +1563,7 @@ class AdaptiveSessionService:
             row = db.get(LearningSession, str(UUID(session_id)))
             self._assert_owned(row, actor_id)
             assert row is not None
-            return self._progress(db, row)
+            return self._progress(db, row, self._anderswo_erledigt(db, row))
 
     def _bewerten(
         self,
@@ -1778,7 +1807,7 @@ class AdaptiveSessionService:
         )
         db.add(evaluation)
         db.flush()
-        successful = bewertung.score >= 0.65
+        successful = bewertung.score >= _GELUNGEN_AB
         applied = False
         if bewertung.accepted and zaehlt:
             applied = self._apply_mastery_and_review(
@@ -2120,19 +2149,60 @@ class AdaptiveSessionService:
             raise LookupError("attempt is unknown")
         return attempt
 
-    @staticmethod
-    def _offene_versuche(db: Session, session_id: str) -> int:
-        return (
-            db.scalar(
-                select(func.count(LearningAttempt.id))
-                .outerjoin(LearningResponse, LearningResponse.attempt_id == LearningAttempt.id)
-                .where(
-                    LearningAttempt.session_id == session_id,
-                    LearningResponse.id.is_(None),
-                )
-            )
-            or 0
+    def _anderswo_erledigt(self, db: Session, row: LearningSession) -> frozenset[str]:
+        """The unanswered attempts of a list whose task was solved in another practice session.
+
+        Derived whenever it is read, never stored: the same person answered the same task (activity
+        id, in any revision of the course) in another training session, successfully and not before
+        the attempt was created. Only an accepted evaluation decides; for an answer held for review
+        that is the person's one. Empty for adaptive sessions and exams. One query per list.
+        """
+        if row.ablauf != "liste":
+            return frozenset()
+        eigener, eigene_aufgabe, eigene_antwort = (
+            aliased(LearningAttempt), aliased(AdaptiveItem), aliased(LearningResponse)
         )
+        return frozenset(
+            db.scalars(
+                select(eigener.id)
+                .join(eigene_aufgabe, eigene_aufgabe.id == eigener.item_id)
+                .join(AdaptiveItem, AdaptiveItem.activity_id == eigene_aufgabe.activity_id)
+                .join(LearningAttempt, LearningAttempt.item_id == AdaptiveItem.id)
+                .join(LearningSession, LearningSession.id == LearningAttempt.session_id)
+                .join(LearningResponse, LearningResponse.attempt_id == LearningAttempt.id)
+                .join(LearningEvaluation, LearningEvaluation.response_id == LearningResponse.id)
+                .where(
+                    eigener.session_id == row.id,
+                    ~select(eigene_antwort.id).where(eigene_antwort.attempt_id == eigener.id).exists(),
+                    LearningSession.id != row.id,
+                    LearningSession.actor_id == row.actor_id,
+                    LearningSession.course_id == row.course_id,
+                    LearningSession.mode == "training",
+                    LearningResponse.created_at >= eigener.selected_at,
+                    LearningEvaluation.accepted.is_(True),
+                    LearningEvaluation.score >= _GELUNGEN_AB,
+                )
+            ).all()
+        )
+
+    def _assert_nicht_anderswo(
+        self, db: Session, row: LearningSession, attempt: LearningAttempt
+    ) -> None:
+        if attempt.id in self._anderswo_erledigt(db, row):
+            raise PersistenceConflict("adaptive task was already done in another session")
+
+    @staticmethod
+    def _offene_versuche(
+        db: Session, row: LearningSession, anderswo: frozenset[str]
+    ) -> list[LearningAttempt]:
+        """The attempts of a list that still take an answer, in list order."""
+        unbeantwortet = db.scalars(
+            select(LearningAttempt)
+            .outerjoin(LearningResponse, LearningResponse.attempt_id == LearningAttempt.id)
+            .where(LearningAttempt.session_id == row.id, LearningResponse.id.is_(None))
+            .order_by(LearningAttempt.ordinal)
+        ).all()
+        return [attempt for attempt in unbeantwortet if attempt.id not in anderswo]
 
     def _select_item(
         self,
@@ -2262,20 +2332,26 @@ class AdaptiveSessionService:
         answer_audit: _AnswerAudit | None = None,
     ) -> SessionTurn:
         task = None
-        if row.state == "active":
-            attempt = self._current_attempt(db, row.id)
+        state = row.state
+        anderswo = self._anderswo_erledigt(db, row)
+        if state == "active":
+            attempt = self._current_attempt(db, row, anderswo)
             item = db.get(AdaptiveItem, attempt.item_id) if attempt else None
             task = self._public_task(item, row.id) if item is not None else None
-        summary = self._summary(db, row) if row.state == "completed" else None
+            if attempt is None and row.ablauf == "liste":
+                # The rest was done elsewhere: the list is over. Reading writes nothing, the row
+                # stays "active".
+                state = "completed"
+        summary = self._summary(db, row) if state == "completed" else None
         return SessionTurn(
             session_id=row.id,
             course_id=row.course_id,
             session_revision=row.revision,
-            state=row.state,
+            state=state,
             mode=row.mode,
             ablauf=row.ablauf,
             task=task,
-            progress=self._progress(db, row),
+            progress=self._progress(db, row, anderswo),
             feedback=feedback,
             summary=summary,
             audit=AuditReceipt(
@@ -2315,13 +2391,16 @@ class AdaptiveSessionService:
             results=results,
         )
 
-    def _progress(self, db: Session, row: LearningSession) -> SessionProgress:
-        completed = db.scalar(
+    def _progress(
+        self, db: Session, row: LearningSession, anderswo: frozenset[str]
+    ) -> SessionProgress:
+        """Answered here or, in a list, done elsewhere."""
+        beantwortet = db.scalar(
             select(func.count(LearningResponse.id))
             .join(LearningAttempt, LearningAttempt.id == LearningResponse.attempt_id)
             .where(LearningAttempt.session_id == row.id)
         ) or 0
-        return SessionProgress(completed=completed, total=self._total(row))
+        return SessionProgress(completed=beantwortet + len(anderswo), total=self._total(row))
 
     def _with_readback(self, turn: SessionTurn) -> SessionTurn:
         with self._session_factory() as db:
@@ -2461,26 +2540,18 @@ class AdaptiveSessionService:
             values.setdefault(item_id, []).append(concept_id)
         return {key: tuple(sorted(value)) for key, value in values.items()}
 
-    @staticmethod
-    def _current_attempt(db: Session, session_id: str) -> LearningAttempt | None:
-        row = db.get(LearningSession, session_id)
-        if row is not None and row.ablauf == "liste":
-            # The next open task of the list; when all are answered, the last one.
-            offen = db.scalar(
-                select(LearningAttempt)
-                .outerjoin(LearningResponse, LearningResponse.attempt_id == LearningAttempt.id)
-                .where(
-                    LearningAttempt.session_id == session_id,
-                    LearningResponse.id.is_(None),
-                )
-                .order_by(LearningAttempt.ordinal)
-                .limit(1)
-            )
-            if offen is not None:
-                return offen
+    def _current_attempt(
+        self, db: Session, row: LearningSession, anderswo: frozenset[str] | None = None
+    ) -> LearningAttempt | None:
+        """The attempt to work on: in a list the next open one (None when none is left), else the
+        newest. `anderswo`: `_anderswo_erledigt` of the session, if the caller has it already."""
+        if row.ablauf == "liste":
+            if anderswo is None:
+                anderswo = self._anderswo_erledigt(db, row)
+            return next(iter(self._offene_versuche(db, row, anderswo)), None)
         return db.scalar(
             select(LearningAttempt)
-            .where(LearningAttempt.session_id == session_id)
+            .where(LearningAttempt.session_id == row.id)
             .order_by(LearningAttempt.ordinal.desc())
             .limit(1)
         )

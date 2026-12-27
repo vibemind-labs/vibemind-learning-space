@@ -408,3 +408,43 @@ def test_nachlesen_anpassend_verlangt_gleiche_revision(tmp_path: Path) -> None:
 
     with pytest.raises(PersistenceConflict, match="readback failed"):
         service._with_readback(turn)
+
+
+def test_liste_ganz_anderswo_erledigt(tmp_path: Path) -> None:
+    # Not one own answer: the list is over all the same, with a summary the caller can read.
+    factory, course_id = _store(tmp_path, [1, 2, 3])
+    service = _service(factory)
+    liste = _start(service, course_id)
+    andere = _start(service, course_id, ablauf=None)
+    for _ in range(3):
+        with factory() as db:
+            antwort = dict(db.get(AdaptiveItem, andere.task.id).expected_answer)
+        andere = service.answer(AnswerCommand(
+            session_id=andere.session_id, actor_id=ACTOR,
+            expected_session_revision=andere.session_revision, answer=antwort,
+        ))
+
+    turn = service.current(liste.session_id, actor_id=ACTOR)
+
+    assert turn.state == "completed" and turn.progress.completed == 3
+    assert turn.model_dump(mode="json")["summary"] == {
+        "attempted": 0, "correct": 0, "partial": 0, "score": 0.0, "results": [],
+    }
+    eintraege = service.aufgabenliste(liste.session_id, actor_id=ACTOR)
+    assert [e.status for e in eintraege] == ["anderswo_erledigt"] * 3
+
+
+def test_anderswo_erledigt_kostet_eine_abfrage_je_liste(tmp_path: Path) -> None:
+    factory, course_id = _store(tmp_path, [1, 2, 3, 4, 5])
+    service = _service(factory)
+    liste = _start(service, course_id)
+    abfragen: list[str] = []
+
+    @event.listens_for(factory, "do_orm_execute")
+    def mitschreiben(state) -> None:
+        abfragen.append(str(state.statement))
+
+    for lesen in (service.aufgabenliste, service.current):
+        abfragen.clear()
+        lesen(liste.session_id, actor_id=ACTOR)
+        assert len([sql for sql in abfragen if "learning_adaptive_evaluations" in sql]) == 1
