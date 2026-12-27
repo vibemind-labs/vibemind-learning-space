@@ -3,6 +3,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import os
 from pathlib import Path
+import threading
 from uuid import uuid4
 
 import pytest
@@ -18,6 +19,7 @@ from spaces.learning.services.adaptive_engine.models import (
     LearningEvaluation,
     LearningResponse,
     LearningReviewItem,
+    LearningSession,
     MasteryEvidence,
     ReviewSchedule,
 )
@@ -426,6 +428,109 @@ def test_postgres_session_transaction_has_terminal_readback_and_audit(
     assert response is not None
     assert evaluation is not None and evaluation.response_id == response.id
     assert evidence is not None and evidence.evaluation_id == evaluation.id
+
+
+def _gleichzeitig(*wege) -> list[BaseException]:
+    """Run the calls in threads that start together; returns what they raised."""
+    start, fehler = threading.Barrier(len(wege)), []
+
+    def lauf(weg) -> None:
+        try:
+            start.wait(timeout=10)
+            weg()
+        except BaseException as error:  # noqa: BLE001 - the test reports it
+            fehler.append(error)
+
+    faeden = [threading.Thread(target=lauf, args=(weg,), daemon=True) for weg in wege]
+    for faden in faeden:
+        faden.start()
+    for faden in faeden:
+        faden.join(timeout=30)
+    assert not any(faden.is_alive() for faden in faeden), "a call is still waiting for a lock"
+    return fehler
+
+
+def _anzahl_evidenz(factory, course_id: str) -> int:
+    with factory() as db:
+        return db.scalar(
+            select(func.count(MasteryEvidence.id))
+            .join(AdaptiveConcept, AdaptiveConcept.id == MasteryEvidence.concept_id)
+            .where(AdaptiveConcept.course_id == course_id)
+        )
+
+
+def _browser_antwort(service, course_id: str, actor_id: str) -> tuple[str, AnswerCommand]:
+    """A running browser session: the activity of its task and the right answer to it."""
+    turn = service.start(SessionStartCommand(
+        course_id=course_id, actor_id=actor_id, mode="training", blueprint={"max_attempts": 2}))
+    return _richtig(turn).replace("correct-", "activity-"), AnswerCommand(
+        session_id=turn.session_id, actor_id=actor_id,
+        expected_session_revision=turn.session_revision, answer={"choice_id": _richtig(turn)},
+    )
+
+
+def test_gleichzeitige_antworten_ueber_zwei_wege_zaehlen_einmal(postgres_adaptive_session_store) -> None:
+    factory, course_id, _ = postgres_adaptive_session_store
+    service = _service(postgres_adaptive_session_store)
+    aufgabe, antwort = _browser_antwort(service, course_id, "zwei-wege")
+
+    fehler = _gleichzeitig(
+        lambda: service.answer(antwort),
+        lambda: service.record_sequence_answer(
+            actor_id="zwei-wege", course_id=course_id, activity_id=aufgabe,
+            selected=[antwort.answer["choice_id"]]),
+    )
+
+    assert fehler == [] and _anzahl_evidenz(factory, course_id) == 1
+
+
+def test_gleichzeitige_erste_player_antworten_teilen_eine_sitzung(postgres_adaptive_session_store) -> None:
+    factory, course_id, _ = postgres_adaptive_session_store
+    service = _service(postgres_adaptive_session_store)
+
+    fehler = _gleichzeitig(*(
+        lambda nummer=nummer: service.record_sequence_answer(
+            actor_id="player", course_id=course_id, activity_id=f"activity-{nummer}",
+            selected=[f"correct-{nummer}"])
+        for nummer in (1, 2)
+    ))
+
+    assert fehler == [] and _anzahl_evidenz(factory, course_id) == 2
+    with factory() as db:
+        assert db.scalar(select(func.count(LearningSession.id)).where(
+            LearningSession.course_id == course_id)) == 1
+
+
+def test_player_wartet_nicht_auf_die_bewertung_einer_anderen_sitzung(
+    postgres_adaptive_session_store, monkeypatch
+) -> None:
+    factory, course_id, _ = postgres_adaptive_session_store
+    langsam, player = _service(postgres_adaptive_session_store), _service(postgres_adaptive_session_store)
+    aufgabe, antwort = _browser_antwort(langsam, course_id, "waehrend-der-bewertung")
+    bewertet, weiter, bewerten = threading.Event(), threading.Event(), langsam._bewerten
+
+    def warten(*args, **kwargs):
+        bewertet.set()  # `answer` holds its session row here
+        assert weiter.wait(timeout=20)
+        return bewerten(*args, **kwargs)
+
+    monkeypatch.setattr(langsam, "_bewerten", warten)
+    ergebnis: list[dict[str, object]] = []
+
+    def erst_der_player() -> None:
+        assert bewertet.wait(timeout=10)
+        faden = threading.Thread(target=lambda: ergebnis.append(player.record_sequence_answer(
+            actor_id="waehrend-der-bewertung", course_id=course_id, activity_id=aufgabe,
+            selected=[antwort.answer["choice_id"]])), daemon=True)
+        faden.start()
+        faden.join(timeout=5)
+        try:
+            assert not faden.is_alive(), "the player waits for the other session's grading"
+        finally:
+            weiter.set()
+
+    assert _gleichzeitig(lambda: langsam.answer(antwort), erst_der_player) == []
+    assert ergebnis[0]["mastery_applied"] is True and _anzahl_evidenz(factory, course_id) == 1
 
 
 @pytest.mark.parametrize("accepted", [True, False])

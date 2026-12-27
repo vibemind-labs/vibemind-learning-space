@@ -9,7 +9,8 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
-from sqlalchemy import func, select
+from sqlalchemy import event, func, select
+from sqlalchemy.dialects import postgresql
 
 from spaces.learning.services.adaptive_engine.models import (
     LearningEvaluation,
@@ -95,6 +96,93 @@ def test_an_override_needs_a_score_between_0_and_1(held) -> None:
             service.resolve_review(review_id, reviewer_id="reviewer-1", decision="override", score=bad)
     with pytest.raises(ValueError):
         service.resolve_review(review_id, reviewer_id="reviewer-1", decision="maybe")
+
+
+@pytest.fixture()
+def zweimal(tmp_path: Path):
+    """The same rubric task twice in one session; `antworten(accepted)` answers the current one."""
+    engine, factory, course_id = _open_item_store(tmp_path)
+    stub = _RubricStub(accepted=False)
+    service = AdaptiveSessionService(factory, rubric_evaluator=stub)
+    offen = [service.start(SessionStartCommand(
+        course_id=course_id, actor_id="learner-1", mode="training", blueprint={"max_attempts": 2}))]
+
+    def antworten(accepted: bool):
+        stub.accepted = accepted
+        offen.append(service.answer(AnswerCommand(
+            session_id=offen[-1].session_id, actor_id="learner-1",
+            expected_session_revision=offen[-1].session_revision,
+            answer={"text": "Ueber OpenFang, weil es autorisiert."},
+        )))
+        return offen[-1]
+
+    yield service, factory, antworten
+    engine.dispose()
+
+
+def _belege(factory) -> int:
+    with factory() as db:
+        return db.scalar(select(func.count()).select_from(MasteryEvidence))
+
+
+def test_spaete_menschliche_entscheidung_zaehlt_nicht_doppelt(zweimal) -> None:
+    service, factory, antworten = zweimal
+    assert antworten(False).audit.already_counted is False  # held, so not counted yet
+    review_id = service.pending_reviews()[0]["review_id"]
+    assert antworten(True).audit.mastery_applied is True
+
+    ergebnis = service.resolve_review(review_id, reviewer_id="reviewer-1", decision="confirm")
+
+    assert ergebnis["score"] == 0.8 and service.pending_reviews() == []
+    assert ergebnis["mastery_applied"] is False and ergebnis["already_counted"] is True
+    assert _belege(factory) == 1
+    with factory() as db:
+        manual = db.get(LearningEvaluation, ergebnis["human_evaluation_id"])
+        assert manual.evaluator_versions["mastery"] == "already_counted"
+
+
+def test_menschliche_entscheidung_zaehlt_und_die_naechste_antwort_nicht(zweimal) -> None:
+    service, factory, antworten = zweimal
+    antworten(False)
+    review_id = service.pending_reviews()[0]["review_id"]
+    ergebnis = service.resolve_review(review_id, reviewer_id="reviewer-1", decision="confirm")
+    assert ergebnis["mastery_applied"] is True and ergebnis["already_counted"] is False
+
+    assert antworten(True).audit.already_counted is True
+    assert _belege(factory) == 1
+
+
+def test_gehaltene_antwort_nach_gezaehlter_wartet_weiter_auf_den_menschen(zweimal) -> None:
+    service, factory, antworten = zweimal
+    antworten(True)
+    gehalten = antworten(False)
+
+    assert gehalten.audit.already_counted is False and gehalten.audit.readback_verified is True
+    with factory() as db:
+        assert "mastery" not in db.get(LearningEvaluation, gehalten.audit.evaluation_id).evaluator_versions
+    review_id = service.pending_reviews()[0]["review_id"]
+    ergebnis = service.resolve_review(review_id, reviewer_id="reviewer-1", decision="confirm")
+    assert ergebnis["already_counted"] is True and _belege(factory) == 1
+
+
+def test_die_entscheidung_sperrt_nur_ihren_eintrag_bevor_sie_den_lernstand_liest(held, monkeypatch) -> None:
+    """The statements PostgreSQL would get; no session row is locked, so the player cannot block it."""
+    service, factory, _ = held
+    review_id = service.pending_reviews()[0]["review_id"]
+    folge: list[str] = []
+
+    @event.listens_for(factory, "do_orm_execute")
+    def mitschreiben(state) -> None:
+        folge.append(str(state.statement.compile(dialect=postgresql.dialect())))
+
+    monkeypatch.setattr(service, "_lernstand_sperren", lambda db, **_: folge.append("SPERRE"))
+    service.resolve_review(review_id, reviewer_id="reviewer-1", decision="confirm")
+
+    davor = folge[:folge.index("SPERRE")]
+    assert not [sql for sql in davor if "learning_adaptive_mastery" in sql]
+    gesperrt = [sql for sql in davor if "FOR UPDATE" in sql]
+    assert len(gesperrt) == 1 and "FROM learning_adaptive_review_items" in gesperrt[0].replace(" \n", " ")
+    assert not [sql for sql in folge if "FOR UPDATE" in sql and "FROM learning_adaptive_sessions" in sql]
 
 
 @pytest.fixture()

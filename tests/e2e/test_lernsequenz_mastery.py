@@ -53,13 +53,15 @@ def test_right_and_wrong_answers_update_mastery_in_one_session(tmp_path: Path) -
     wrong = service.record_sequence_answer(actor_id="learning-claw", course_id=course, activity_id="a1", selected=["x"])
 
     assert right["score"] == 1.0 and right["mastery_applied"] is True
-    assert wrong["score"] == 0.0
+    assert right["already_counted"] is False
+    # The same task again before it is due: stored, but it does not count a second time.
+    assert wrong["score"] == 0.0 and wrong["mastery_applied"] is False and wrong["already_counted"] is True
     with factory() as db:
         sessions = db.scalars(select(LearningSession)).all()
         assert len(sessions) == 1 and sessions[0].blueprint["source"] == "lernsequenz"
         assert sessions[0].herkunft == "player"
         assert sorted(a.ordinal for a in db.scalars(select(LearningAttempt))) == [1, 2]
-        assert db.scalar(select(func.count()).select_from(MasteryEvidence)) == 2
+        assert db.scalar(select(func.count()).select_from(MasteryEvidence)) == 1
         assert db.scalar(select(ConceptMastery.actor_id)) == "learning-claw"
     assert service.record_sequence_answer(actor_id="learning-claw", course_id=course, activity_id="nope", selected=["y"]) is None
     engine.dispose()

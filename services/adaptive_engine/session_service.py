@@ -78,6 +78,9 @@ _FALLBACK_REVIEW_REASON = "rubric_not_accepted"
 _SOLVED_SCORE = 0.9
 # A code answer whose test cases did not all pass stays just below "correct".
 _TESTS_DECKEL = RICHTIG_AB_RUBRIK - 0.01
+# evaluator_versions["mastery"] of an accepted answer that does not count: the same task was
+# already counted and is not due again. The table is append-only, so it is set on insert.
+_SCHON_GEZAEHLT = "already_counted"
 
 
 # The way a session was started from; every way resumes only its own sessions.
@@ -341,6 +344,8 @@ class AuditReceipt(BaseModel):
     response_id: str | None = None
     evaluation_id: str | None = None
     mastery_applied: bool = False
+    # Accepted and stored, but the same task was already counted and is not due again.
+    already_counted: bool = False
     readback_verified: bool = False
 
 
@@ -388,6 +393,7 @@ class _AnswerAudit:
     evaluation_id: str
     mastery_applied: bool
     criteria: tuple[CriterionFeedback, ...] = ()
+    already_counted: bool = False
 
 
 @dataclass(frozen=True)
@@ -548,6 +554,66 @@ class AdaptiveSessionService:
             return None
         return vorn
 
+    @staticmethod
+    def _lernstand_sperren(db: Session, *, actor_id: str, course_id: str) -> None:
+        """One booking at a time per person and course, until the transaction ends (PostgreSQL).
+
+        Take it before the first read of the learning state: under READ COMMITTED the reads after
+        it see what the previous holder wrote. No model call may run while it is held.
+
+        Lock order: a session row being answered comes before this lock, the player's own session
+        row after it. That cannot block in a circle: the player's attempts are answered in the
+        transaction that creates them, so nothing answering that row gets as far as this lock.
+        """
+        if db.get_bind().dialect.name == "postgresql":
+            db.execute(select(func.pg_advisory_xact_lock(func.hashtextextended(f"{actor_id}|{course_id}", 0))))
+
+    def _zaehlt(self, db: Session, *, actor_id: str, attempt: LearningAttempt, now: datetime) -> bool:
+        """Whether an answer to this attempt's task counts for the person's mastery at `now`.
+
+        The first counted answer to a task (person, course, activity id: in any session and course
+        revision) counts; the next one counts from the earliest due date of the task's concepts.
+        An answer held for a person is not counted yet. To book, hold `_lernstand_sperren`.
+        """
+        gezaehlt = db.scalar(
+            select(MasteryEvidence.id)
+            .join(LearningEvaluation, LearningEvaluation.id == MasteryEvidence.evaluation_id)
+            .join(LearningResponse, LearningResponse.id == LearningEvaluation.response_id)
+            .join(LearningAttempt, LearningAttempt.id == LearningResponse.attempt_id)
+            .join(LearningSession, LearningSession.id == LearningAttempt.session_id)
+            .join(AdaptiveItem, AdaptiveItem.id == LearningAttempt.item_id)
+            .where(
+                LearningSession.actor_id == actor_id,
+                LearningSession.course_id == attempt.course_id,
+                AdaptiveItem.activity_id == self._activity_id(db, attempt),
+            )
+            .limit(1)
+        )
+        if gezaehlt is None:
+            return True
+        concept_ids = db.scalars(
+            select(ItemConcept.concept_id).where(ItemConcept.item_id == attempt.item_id)
+        ).all()
+        for concept_id in concept_ids:
+            # The date at the same concept of the newest revision, else the concept's own one.
+            faellig = None
+            for ziel in (self._begriff_vorn(db, concept_id), concept_id):
+                if ziel is not None and faellig is None:
+                    faellig = db.scalar(
+                        select(ReviewSchedule.due_at).where(
+                            ReviewSchedule.actor_id == actor_id, ReviewSchedule.concept_id == ziel
+                        )
+                    )
+            # Without a date nothing was counted on this concept (its solution changed).
+            if faellig is None or self._aware(faellig) <= now:
+                return True
+        return False
+
+    @staticmethod
+    def _activity_id(db: Session, attempt: LearningAttempt) -> str | None:
+        """The task's stable id; the item id changes with every course revision."""
+        return db.scalar(select(AdaptiveItem.activity_id).where(AdaptiveItem.id == attempt.item_id))
+
     def _vorlaeufig(
         self,
         db: Session,
@@ -559,7 +625,8 @@ class AdaptiveSessionService:
         """Concept key -> mastery the learner's open previews would lead to, were they booked.
 
         Counts the newest preview of every unbooked attempt in the learner's active sessions of
-        the course, if it is readable and accepted. Nothing is written: a preview only counts
+        the course, if it is readable and accepted and its booking would count (`_zaehlt`; the
+        same task open in two sessions counts once). Nothing is written: a preview only counts
         once the learner confirms it. `stand`: key -> (concept id, booked state) of `revision`.
         """
         werte = {key: state or MasteryState() for key, (_, state) in stand.items()}
@@ -578,6 +645,8 @@ class AdaptiveSessionService:
             .order_by(LearningAttempt.selected_at, LearningAttempt.ordinal)
         ).all()
         betroffen: set[str] = set()
+        aufgaben: set[str | None] = set()
+        now = self._aware_now()
         for attempt in versuche:
             neueste = db.scalars(
                 select(LearningVorbewertung)
@@ -592,6 +661,9 @@ class AdaptiveSessionService:
                 or neueste.score is None
                 or neueste.confidence is None
             ):
+                continue
+            aufgabe = self._activity_id(db, attempt)
+            if aufgabe in aufgaben or not self._zaehlt(db, actor_id=actor_id, attempt=attempt, now=now):
                 continue
             concept_ids = db.scalars(
                 select(ItemConcept.concept_id).where(ItemConcept.item_id == attempt.item_id)
@@ -612,6 +684,7 @@ class AdaptiveSessionService:
                     continue
                 werte[key] = update.after
                 betroffen.add(key)
+                aufgaben.add(aufgabe)
         return {key: round(werte[key].posterior_mean, 2) for key in betroffen}
 
     def listen_aufgaben(self, *, course_id: str) -> tuple[int, tuple[PublicTask, ...]]:
@@ -1289,7 +1362,9 @@ class AdaptiveSessionService:
             ).first()
             if item is None:
                 return None
-            row = db.scalars(
+            # Before the search: two first answers at once must not create two player sessions.
+            self._lernstand_sperren(db, actor_id=actor_id, course_id=item.course_id)
+            rows = db.scalars(
                 select(LearningSession)
                 .where(
                     LearningSession.actor_id == actor_id,
@@ -1298,10 +1373,12 @@ class AdaptiveSessionService:
                     LearningSession.mode == "training",
                 )
                 .order_by(LearningSession.created_at.desc())
-                .with_for_update()
             ).all()
-            row = next((r for r in row if herkunft_von(r) == "player"), None)
-            if row is None:
+            row = next((r for r in rows if herkunft_von(r) == "player"), None)
+            if row is not None:
+                # Only this row: another session's `answer` holds its row during a model call.
+                db.refresh(row, with_for_update=True)
+            else:
                 row = LearningSession(
                     id=str(uuid4()), course_id=item.course_id, course_revision=item.course_revision,
                     actor_id=actor_id, mode="training", state="active", revision=1,
@@ -1330,6 +1407,7 @@ class AdaptiveSessionService:
             return {
                 "score": evaluation.score,
                 "mastery_applied": audit.mastery_applied,
+                "already_counted": audit.already_counted,
                 "evaluation_id": evaluation.id,
             }
 
@@ -1362,7 +1440,8 @@ class AdaptiveSessionService:
         """A person confirms or overrides a held AI evaluation.
 
         The AI evaluation stays as evidence; a "manual" evaluation with the person's
-        score is added, mastery is credited from it and the review is resolved.
+        score is added, mastery is credited from it (unless the same task was counted in the
+        meantime and is not due again) and the review is resolved.
         """
         if decision not in {"confirm", "override"}:
             raise ValueError("review decision must be confirm or override")
@@ -1386,6 +1465,10 @@ class AdaptiveSessionService:
             attempt = db.get(LearningAttempt, response.attempt_id)
             session_row = db.get(LearningSession, attempt.session_id)
             final = float(ai.score if decision == "confirm" else score)
+            self._lernstand_sperren(
+                db, actor_id=session_row.actor_id, course_id=session_row.course_id
+            )
+            zaehlt = self._zaehlt(db, actor_id=session_row.actor_id, attempt=attempt, now=now)
             human = LearningEvaluation(
                 id=str(uuid4()),
                 response_id=ai.response_id,
@@ -1397,13 +1480,17 @@ class AdaptiveSessionService:
                     "human_review_confirmed" if decision == "confirm" else "human_review_override",
                     answer_outcome_code(final),
                 ],
-                evaluator_versions={"reviewer": reviewer_id, "decides": ai.id},
+                evaluator_versions={
+                    "reviewer": reviewer_id,
+                    "decides": ai.id,
+                    **({} if zaehlt else {"mastery": _SCHON_GEZAEHLT}),
+                },
                 source_refs=list(ai.source_refs),
                 created_at=now,
             )
             db.add(human)
             db.flush()
-            applied = self._apply_mastery_and_review(
+            applied = zaehlt and self._apply_mastery_and_review(
                 db,
                 actor_id=session_row.actor_id,
                 attempt=attempt,
@@ -1431,6 +1518,7 @@ class AdaptiveSessionService:
                 "decision": decision,
                 "score": final,
                 "mastery_applied": applied,
+                "already_counted": not zaehlt,
                 "human_evaluation_id": human.id,
             }
 
@@ -1646,7 +1734,14 @@ class AdaptiveSessionService:
         bewertung: _Bewertung,
         now: datetime,
     ) -> tuple[LearningEvaluation, _AnswerAudit]:
-        """Persist a graded answer and apply mastery, misconceptions and the review queue."""
+        """Persist a graded answer and apply mastery, misconceptions and the review queue.
+
+        An answer that does not count (`_zaehlt`) is stored and changes no learning state; an
+        accepted one says so in its evaluation, a held one waits for the person's decision.
+        """
+        self._lernstand_sperren(db, actor_id=row.actor_id, course_id=row.course_id)
+        zaehlt = self._zaehlt(db, actor_id=row.actor_id, attempt=attempt, now=now)
+        already_counted = bewertung.accepted and not zaehlt
         encoded = json.dumps(bewertung.answer, sort_keys=True, separators=(",", ":"))
         response = LearningResponse(
             id=bewertung.response_id,
@@ -1666,7 +1761,11 @@ class AdaptiveSessionService:
             confidence=bewertung.confidence,
             accepted=bewertung.accepted,
             rationale_codes=list(bewertung.rationale_codes),
-            evaluator_versions=bewertung.evaluator_versions,
+            evaluator_versions=(
+                {**bewertung.evaluator_versions, "mastery": _SCHON_GEZAEHLT}
+                if already_counted
+                else bewertung.evaluator_versions
+            ),
             source_refs=list(bewertung.source_refs),
             created_at=now,
         )
@@ -1674,7 +1773,7 @@ class AdaptiveSessionService:
         db.flush()
         successful = bewertung.score >= 0.65
         applied = False
-        if bewertung.accepted:
+        if bewertung.accepted and zaehlt:
             applied = self._apply_mastery_and_review(
                 db,
                 actor_id=row.actor_id,
@@ -1683,7 +1782,7 @@ class AdaptiveSessionService:
                 successful=successful,
                 now=now,
             )
-        else:
+        elif not bewertung.accepted:
             assert bewertung.review_reason is not None
             db.add(
                 LearningReviewItem(
@@ -1697,15 +1796,16 @@ class AdaptiveSessionService:
                     resolved_at=None,
                 )
             )
-        self._update_misconceptions(
-            db,
-            actor_id=row.actor_id,
-            item=item,
-            evaluation=evaluation,
-            successful=bewertung.accepted and successful,
-        )
+        if zaehlt:
+            self._update_misconceptions(
+                db,
+                actor_id=row.actor_id,
+                item=item,
+                evaluation=evaluation,
+                successful=bewertung.accepted and successful,
+            )
         return evaluation, _AnswerAudit(
-            response.id, evaluation.id, applied, bewertung.criteria
+            response.id, evaluation.id, applied, bewertung.criteria, already_counted
         )
 
     def _apply_mastery_and_review(
@@ -2175,6 +2275,7 @@ class AdaptiveSessionService:
                 response_id=answer_audit.response_id if answer_audit else None,
                 evaluation_id=answer_audit.evaluation_id if answer_audit else None,
                 mastery_applied=answer_audit.mastery_applied if answer_audit else False,
+                already_counted=answer_audit.already_counted if answer_audit else False,
                 readback_verified=False,
             ),
         )
@@ -2236,10 +2337,15 @@ class AdaptiveSessionService:
                         LearningReviewItem.evaluation_id == turn.audit.evaluation_id
                     )
                 )
+                # Without evidence or review an evaluation must say itself that it does not count.
                 verified = (
                     verified
                     and evaluation is not None
-                    and bool(evidence_count or review_count)
+                    and bool(
+                        evidence_count
+                        or review_count
+                        or evaluation.evaluator_versions.get("mastery") == _SCHON_GEZAEHLT
+                    )
                 )
         if not verified:
             raise PersistenceConflict("adaptive session readback failed")
