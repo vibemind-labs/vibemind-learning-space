@@ -197,6 +197,62 @@ def test_session_tool_rejects_stale_revision_without_success_intent(tmp_path: Pa
     engine.dispose()
 
 
+@pytest.mark.parametrize(
+    "payload_zusatz",
+    [
+        {},
+        {"course_revision": 99},
+        {"course_revision": -1},
+        {"course_revision": "alt"},
+        {"course_revision": True},
+        {"course_revision": None},
+        {"course_revision": {"nummer": 1}},
+    ],
+)
+def test_start_und_resume_ignorieren_die_fassung(
+    tmp_path: Path, payload_zusatz: dict[str, object]
+) -> None:
+    engine, factory, course_id = _store(tmp_path)
+    dispatcher = LearningDispatcher(
+        gateways=build_session_gateways(AdaptiveSessionService(factory)),
+        receipts=InMemoryReceiptStore(),
+    )
+
+    def fortsetzen(kurs: str) -> dict:
+        return _call(
+            dispatcher,
+            LearningToolName.SESSION_RESUME.value,
+            _event("learning.session.resume", course_id=kurs, payload=payload_zusatz),
+        )
+
+    # Nothing to resume yet: the answer names Learning's newest revision, 0 without a catalog.
+    leer = fortsetzen(course_id)
+    assert leer["state"] == "completed", leer
+    assert leer["result"] == {"session": None} and leer["aggregate"]["revision"] == 1
+    ohne_katalog = fortsetzen(str(uuid4()))
+    assert ohne_katalog["state"] == "completed", ohne_katalog
+    assert ohne_katalog["aggregate"]["revision"] == 0
+
+    gestartet = _call(
+        dispatcher,
+        LearningToolName.SESSION_START.value,
+        _event(
+            "learning.session.start",
+            course_id=course_id,
+            idempotency_key="session-start-fassung",
+            payload={"mode": "training", "blueprint": {"max_attempts": 2}, **payload_zusatz},
+        ),
+    )
+    assert gestartet["state"] == "completed", gestartet
+    fortgesetzt = fortsetzen(course_id)
+    assert fortgesetzt["state"] == "completed", fortgesetzt
+    assert (
+        fortgesetzt["result"]["session"]["session_id"]
+        == gestartet["result"]["session"]["session_id"]
+    )
+    engine.dispose()
+
+
 # ---- task_preview / task_confirm -------------------------------------------------------
 
 PNG_B64 = base64.b64encode(b"\x89PNG\r\n\x1a\nhandschrift-test").decode("ascii")

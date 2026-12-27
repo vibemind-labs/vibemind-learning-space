@@ -98,7 +98,8 @@ class _Command(BaseModel):
 
 class SessionStartCommand(_Command):
     course_id: str
-    course_revision: int = Field(ge=1)
+    # Accepted from older callers and ignored: `start` takes the newest approved catalog.
+    course_revision: int | None = None
     actor_id: str = Field(min_length=1, max_length=128)
     mode: Literal["training", "exam"]
     blueprint: dict[str, object]
@@ -411,10 +412,12 @@ class AdaptiveSessionService:
         self._external_rubric_types = external_rubric_types
 
     def start(self, command: SessionStartCommand) -> SessionTurn:
+        """Start a session on the newest course revision with approved items, whatever the caller sent."""
         now = self._aware_now()
         with self._session_factory() as db, db.begin():
-            items = self._catalog(db, command.course_id, command.course_revision)
-            if not items:
+            revision = self._neueste_revision(db, command.course_id)
+            items = self._catalog(db, command.course_id, revision) if revision is not None else ()
+            if revision is None or not items:
                 raise LookupError("adaptive course revision has no approved items")
             if command.ablauf == "liste" and command.mode != "training":
                 raise ValueError("list sessions are training only")
@@ -424,7 +427,7 @@ class AdaptiveSessionService:
             row = LearningSession(
                 id=str(uuid4()),
                 course_id=command.course_id,
-                course_revision=command.course_revision,
+                course_revision=revision,
                 actor_id=command.actor_id,
                 mode=command.mode,
                 state="active",
@@ -450,8 +453,7 @@ class AdaptiveSessionService:
         """The newest active TRAINING session of the person in this course, of any revision.
 
         A new course revision must not orphan a running practice session, and exam sessions are
-        never resumed. `course_revision` is still accepted (callers send it) but does not filter;
-        new sessions keep taking their revision from the caller.
+        never resumed. `course_revision` is still accepted (callers send it) but does not filter.
         """
         del course_revision
         course_id = str(UUID(course_id))
@@ -468,6 +470,12 @@ class AdaptiveSessionService:
                 .limit(1)
             )
             return self._with_readback(self._turn(db, row)) if row is not None else None
+
+    def neueste_revision(self, course_id: str) -> int | None:
+        """The course revision a new session would start on; None without approved items."""
+        course_id = str(UUID(course_id))
+        with self._session_factory() as db:
+            return self._neueste_revision(db, course_id)
 
     @staticmethod
     def _neueste_revision(db: Session, course_id: str) -> int | None:
@@ -1239,7 +1247,7 @@ class AdaptiveSessionService:
 
         The checkpoint comes from the same factory activity as the practice item; the
         engine scores it itself (deterministic) inside one "lernsequenz" session per
-        learner and course revision. None when the course has no such choice item.
+        learner and course revision. None when the course has no such approved choice item.
         """
         if not selected or len(selected) > 12:
             raise ValueError("choose at least one option")
@@ -1250,6 +1258,7 @@ class AdaptiveSessionService:
                 .where(
                     AdaptiveItem.course_id == course_id,
                     AdaptiveItem.activity_id == activity_id,
+                    AdaptiveItem.quality_status == "approved",
                     AdaptiveItem.item_type.in_(("single_choice", "multiple_choice")),
                 )
                 .order_by(AdaptiveItem.course_revision.desc())

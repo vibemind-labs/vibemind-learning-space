@@ -659,6 +659,8 @@ def test_mathe_kurs_setzt_formelsatz_auf_jedem_item(tmp_path):
     eintraege = [_eintrag("quiz", _quiz("Welcher Wert ist $f(1)$?", "k1")), _eintrag("zahl", _zahl())]
 
     WerkstattKatalog(factory).projizieren(COURSE, 3, eintraege, None, fach="mathe")
+    service = AdaptiveSessionService(factory)
+    turn = _start(service, 3)  # while revision 3 is still the newest
     WerkstattKatalog(factory).projizieren(COURSE, 4, eintraege, None)
 
     mathe, terminal = _items(factory, 3), _items(factory, 4)
@@ -669,8 +671,6 @@ def test_mathe_kurs_setzt_formelsatz_auf_jedem_item(tmp_path):
     assert terminal["zahl"].scoring_config["presentation"] == {"unit": "x ="}
 
     # The served task carries the switch (and the unit), never the solution.
-    service = AdaptiveSessionService(factory)
-    turn = _start(service, 3)
     gesehen = {}
     while turn.task is not None and turn.task.id not in gesehen:
         gesehen[turn.task.id] = dict(turn.task.presentation)

@@ -64,6 +64,32 @@ def test_right_and_wrong_answers_update_mastery_in_one_session(tmp_path: Path) -
     engine.dispose()
 
 
+def test_player_nimmt_nur_freigegebene_aufgaben(tmp_path: Path) -> None:
+    # Revision 3 holds the same task with another solution, but is still in review.
+    engine, factory, course = _store(tmp_path)
+    concept, item = str(uuid4()), str(uuid4())
+    with factory() as db, db.begin():
+        db.add(AdaptiveConcept(id=concept, course_id=course, course_revision=3, concept_key="pruefen", title="Prüfen"))
+        db.add(AdaptiveItem(
+            id=item, course_id=course, course_revision=3, activity_id="a1", item_type="single_choice",
+            difficulty=0.5, quality_status="review", expected_answer={"choice_id": "x"},
+            scoring_config={"prompt": "Wann prüfen?", "options": [{"id": "x", "label": "Jährlich"},
+                            {"id": "y", "label": "Vor jedem Einsatz"}], "source_refs": ["source://s/1"], "hints": []},
+            rubric=[],
+        ))
+        db.add(ItemConcept(item_id=item, concept_id=concept, course_id=course, course_revision=3))
+
+    result = AdaptiveSessionService(factory).record_sequence_answer(
+        actor_id="learning-claw", course_id=course, activity_id="a1", selected=["y"]
+    )
+
+    assert result["score"] == 1.0
+    with factory() as db:
+        sitzung = db.scalars(select(LearningSession)).one()
+        assert sitzung.course_revision == 2
+    engine.dispose()
+
+
 # --- over HTTP, for the signed-in person -------------------------------------------
 
 def test_player_answers_count_for_the_person_in_the_token(tmp_path: Path, monkeypatch) -> None:

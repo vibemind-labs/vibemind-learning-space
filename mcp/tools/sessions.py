@@ -211,13 +211,11 @@ class AdaptiveSessionGateway:
         course_id = request.event.course_id
         if course_id is None:
             raise ValueError("session start requires course_id")
+        # `course_revision` may still be in the payload (older callers); Learning picks the catalog.
         payload = request.event.payload
-        revision = payload.get("course_revision")
         mode = payload.get("mode")
         ablauf = payload.get("ablauf", "anpassend")
         blueprint = payload.get("blueprint")
-        if isinstance(revision, bool) or not isinstance(revision, int):
-            raise ValueError("session start requires course_revision")
         if mode not in {"training", "exam"} or not isinstance(blueprint, dict):
             raise ValueError("session start mode or blueprint is invalid")
         if ablauf not in {"anpassend", "liste"}:
@@ -225,7 +223,6 @@ class AdaptiveSessionGateway:
         return self._service.start(
             SessionStartCommand(
                 course_id=str(course_id),
-                course_revision=revision,
                 actor_id=request.event.actor.actor_id,
                 mode=mode,
                 blueprint=blueprint,
@@ -235,18 +232,15 @@ class AdaptiveSessionGateway:
 
     def _resume(self, request: ToolRequestV1) -> ApplicationOutcomeV1:
         course_id = request.event.course_id
-        revision = request.event.payload.get("course_revision")
         if course_id is None:
             raise ValueError("session resume requires course_id")
-        if isinstance(revision, bool) or not isinstance(revision, int):
-            raise ValueError("session resume requires course_revision")
         turn = self._service.resume(
             course_id=str(course_id),
-            course_revision=revision,
             actor_id=request.event.actor.actor_id,
         )
         if turn is not None:
             return self._turn_outcome(turn, intent=False)
+        revision = self._service.neueste_revision(str(course_id)) or 0
         return self._course_outcome(str(course_id), revision, {"session": None})
 
     def _overview(self, request: ToolRequestV1) -> ApplicationOutcomeV1:

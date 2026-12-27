@@ -3,6 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 from uuid import uuid4
 
+import pytest
 from sqlalchemy import create_engine, event
 from sqlalchemy.orm import sessionmaker
 
@@ -18,6 +19,7 @@ from spaces.learning.services.adaptive_engine.models import (
     AdaptiveItem,
     ConceptMastery,
     ItemConcept,
+    LearningSession,
 )
 from spaces.learning.services.adaptive_engine.session_service import (
     AdaptiveSessionService,
@@ -28,7 +30,15 @@ from spaces.learning.services.db.models import Base
 ACTOR = "lh-1-test"
 
 
-def _build(tmp_path: Path):
+# Aufgaben je Kursfassung: 2 ist die hoechste freigegebene, 3 ist nur im Review.
+_KATALOG = {
+    1: (("alt", "Alt", "approved"),),
+    2: (("beta", "Beta", "approved"), ("alpha", "Alpha", "approved")),
+    3: (("entwurf", "Entwurf", "review"),),
+}
+
+
+def _build(tmp_path: Path, revisionen: tuple[int, ...] = (1, 2, 3)):
     engine = create_engine(f"sqlite:///{tmp_path / 'resume.db'}")
 
     @event.listens_for(engine, "connect")
@@ -40,63 +50,64 @@ def _build(tmp_path: Path):
     factory = sessionmaker(bind=engine, expire_on_commit=False)
     course_id = str(uuid4())
     concepts: dict[str, str] = {}
-
-    def add_item(db, revision: int, key: str, title: str, status: str) -> None:
-        concept_id = str(uuid4())
-        item_id = str(uuid4())
-        concepts[f"{revision}:{key}"] = concept_id
-        db.add(
-            AdaptiveConcept(
-                id=concept_id,
-                course_id=course_id,
-                course_revision=revision,
-                concept_key=key,
-                title=title,
-            )
-        )
-        db.add(
-            AdaptiveItem(
-                id=item_id,
-                course_id=course_id,
-                course_revision=revision,
-                activity_id=f"activity-{revision}-{key}",
-                item_type="single_choice",
-                difficulty=0.3,
-                quality_status=status,
-                expected_answer={"choice_id": "a"},
-                scoring_config={
-                    "prompt": "Frage?",
-                    "options": [
-                        {"id": "a", "label": "Ja"},
-                        {"id": "b", "label": "Nein"},
-                    ],
-                    "source_refs": ["source://course/1"],
-                    "hints": ["Hinweis."],
-                    "representation": "quiz",
-                    "remediation_tags": [],
-                },
-                rubric=[],
-            )
-        )
-        db.add(
-            ItemConcept(
-                item_id=item_id,
-                concept_id=concept_id,
-                course_id=course_id,
-                course_revision=revision,
-            )
-        )
-
-    with factory() as db, db.begin():
-        add_item(db, 1, "alt", "Alt", "approved")
-        # Revision 2 ist die hoechste freigegebene; Revision 3 ist nur im Review.
-        add_item(db, 2, "beta", "Beta", "approved")
-        add_item(db, 2, "alpha", "Alpha", "approved")
-        add_item(db, 3, "entwurf", "Entwurf", "review")
+    for revision in revisionen:
+        concepts.update(_revision_nachlegen(factory, course_id, revision))
     return engine, factory, course_id, concepts
 
 
-def _start(service: AdaptiveSessionService, course_id: str, revision: int):
+def _revision_nachlegen(factory, course_id: str, revision: int) -> dict[str, str]:
+    """Legt den Katalog einer Fassung an, auch nachtraeglich neben laufenden Sitzungen."""
+    concepts: dict[str, str] = {}
+    with factory() as db, db.begin():
+        for key, title, status in _KATALOG[revision]:
+            concept_id = str(uuid4())
+            item_id = str(uuid4())
+            concepts[f"{revision}:{key}"] = concept_id
+            db.add(
+                AdaptiveConcept(
+                    id=concept_id,
+                    course_id=course_id,
+                    course_revision=revision,
+                    concept_key=key,
+                    title=title,
+                )
+            )
+            db.add(
+                AdaptiveItem(
+                    id=item_id,
+                    course_id=course_id,
+                    course_revision=revision,
+                    activity_id=f"activity-{revision}-{key}",
+                    item_type="single_choice",
+                    difficulty=0.3,
+                    quality_status=status,
+                    expected_answer={"choice_id": "a"},
+                    scoring_config={
+                        "prompt": "Frage?",
+                        "options": [
+                            {"id": "a", "label": "Ja"},
+                            {"id": "b", "label": "Nein"},
+                        ],
+                        "source_refs": ["source://course/1"],
+                        "hints": ["Hinweis."],
+                        "representation": "quiz",
+                        "remediation_tags": [],
+                    },
+                    rubric=[],
+                )
+            )
+            db.add(
+                ItemConcept(
+                    item_id=item_id,
+                    concept_id=concept_id,
+                    course_id=course_id,
+                    course_revision=revision,
+                )
+            )
+    return concepts
+
+
+def _start(service: AdaptiveSessionService, course_id: str, revision: int | None):
     return service.start(
         SessionStartCommand(
             course_id=course_id,
@@ -136,6 +147,27 @@ def _resume_request(course_id: str, revision: int) -> ToolRequestV1:
         course_id,
         {"course_revision": revision},
     )
+
+
+@pytest.mark.parametrize("mitgeschickt", [1, 3, 99, 0, -1, None])
+def test_start_nimmt_neuesten_freigegebenen_katalog(
+    tmp_path: Path, mitgeschickt: int | None
+) -> None:
+    engine, factory, course_id, _ = _build(tmp_path)
+    turn = _start(AdaptiveSessionService(factory), course_id, mitgeschickt)
+    with factory() as db:
+        assert db.get(LearningSession, turn.session_id).course_revision == 2
+        assert db.get(AdaptiveItem, turn.task.id).course_revision == 2
+    engine.dispose()
+
+
+def test_start_ohne_freigegebene_fassung_wird_abgelehnt(tmp_path: Path) -> None:
+    engine, factory, course_id, _ = _build(tmp_path, revisionen=(3,))
+    service = AdaptiveSessionService(factory)
+    assert service.neueste_revision(course_id) is None
+    with pytest.raises(LookupError, match="adaptive course revision has no approved items"):
+        _start(service, course_id, 3)
+    engine.dispose()
 
 
 def test_ueberblick_nimmt_hoechste_freigegebene_revision(tmp_path: Path) -> None:
@@ -280,9 +312,11 @@ def _start_mode(service: AdaptiveSessionService, course_id: str, revision: int, 
 
 def test_resume_setzt_sitzung_einer_aelteren_revision_fort(tmp_path: Path) -> None:
     # Ruling K: eine neue Kursrevision darf eine laufende Uebung nicht verwaisen lassen.
-    engine, factory, course_id, _ = _build(tmp_path)
+    engine, factory, course_id, _ = _build(tmp_path, revisionen=(1,))
     service = AdaptiveSessionService(factory)
     alt = _start(service, course_id, 1)
+    _revision_nachlegen(factory, course_id, 2)
+    _revision_nachlegen(factory, course_id, 3)
     resumed = service.resume(course_id=course_id, course_revision=2, actor_id=ACTOR)
     assert resumed is not None and resumed.session_id == alt.session_id
     overview = service.ueberblick(course_id=course_id, actor_id=ACTOR)
@@ -296,18 +330,18 @@ def test_resume_setzt_sitzung_einer_aelteren_revision_fort(tmp_path: Path) -> No
 def _aelter_machen(factory, session_id: str) -> None:
     from datetime import timedelta
 
-    from spaces.learning.services.adaptive_engine.models import LearningSession
-
     with factory() as db, db.begin():
         row = db.get(LearningSession, session_id)
         row.created_at = row.created_at - timedelta(hours=1)
 
 
 def test_resume_nimmt_neueste_aktive_uebung(tmp_path: Path) -> None:
-    engine, factory, course_id, _ = _build(tmp_path)
+    engine, factory, course_id, _ = _build(tmp_path, revisionen=(1,))
     service = AdaptiveSessionService(factory)
     alt = _start(service, course_id, 1)
     _aelter_machen(factory, alt.session_id)
+    _revision_nachlegen(factory, course_id, 2)
+    _revision_nachlegen(factory, course_id, 3)
     neu = _start(service, course_id, 2)
     resumed = service.resume(course_id=course_id, course_revision=1, actor_id=ACTOR)
     assert resumed is not None and resumed.session_id == neu.session_id
