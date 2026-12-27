@@ -209,6 +209,34 @@ def test_verwerfen_waehrend_einer_laufenden_abfrage() -> None:
     assert gruppen.mitglied(ACTOR_A, 7).gruppe_name == "Dienstag"
 
 
+@pytest.mark.parametrize("alte_antwort", ["mitglied", "kein_mitglied"])
+def test_alte_abfrage_ueberschreibt_keinen_frischen_eintrag(alte_antwort: str) -> None:
+    # Reihenfolge: alte Abfrage startet, die Uebergabe verwirft, eine neue Abfrage puffert, dann erst antwortet die alte.
+    lh = FakeLearnHouse()
+    lh.eintragen(7, ACTOR_A, gruppe_name="Dienstag")
+    offen = [True]
+
+    def antwort(anfrage: httpx.Request) -> httpx.Response:
+        if not offen:
+            return lh(anfrage)
+        offen.clear()
+        gruppen.verwerfen(ACTOR_A)
+        assert gruppen.mitglied(ACTOR_A, 7).gruppe_name == "Dienstag"
+        if alte_antwort == "kein_mitglied":
+            return httpx.Response(404)
+        return httpx.Response(200, json={**lh.antworten[("7", ACTOR_A)], "gruppe_name": "Montag"})
+
+    gruppen = Gruppen(LH, SERVICE_KEY, http=httpx.Client(transport=httpx.MockTransport(antwort)), uhr=Uhr())
+    if alte_antwort == "kein_mitglied":
+        with pytest.raises(KeinMitglied):
+            gruppen.mitglied(ACTOR_A, 7)
+    else:
+        gruppen.mitglied(ACTOR_A, 7)
+    assert gruppen.gemerkt(ACTOR_A, 7).gruppe_name == "Dienstag"
+    assert gruppen.mitglied(ACTOR_A, 7).gruppe_name == "Dienstag"
+    assert len(lh.anfragen) == 1  # der frische Eintrag gilt weiter als frisch
+
+
 def test_kein_mitglied_404() -> None:
     lh = FakeLearnHouse()
     with pytest.raises(KeinMitglied):

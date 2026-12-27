@@ -104,6 +104,36 @@ def test_inhaber_faellt_bei_netzfehler_auf_den_notweg_zurueck() -> None:
     assert katalog.kurse("lh-1-inhaber") == (Kurs(KURS, "Notwegkurs"),)
 
 
+def test_inhaber_liste_meldet_ob_sie_vollstaendig_ist() -> None:
+    antworten = [_kurse({"course_id": KURS_B, "titel": "B"}), httpx.Response(503), httpx.Response(404), _kurse()]
+    katalog, gesehen, uhr = _katalog(lambda r: antworten.pop(0))
+    b, notweg = Kurs(KURS_B, "B"), Kurs(KURS, "Notwegkurs")
+    assert katalog.kurse_mit_stand("lh-1-inhaber") == ((b, notweg), True)
+    uhr.t += PUFFER_S
+    # Ausfall: unvollstaendig, auch solange nur die Fehlanzeige gepuffert ist.
+    assert katalog.kurse_mit_stand("lh-1-inhaber") == ((notweg,), False)
+    uhr.t += PUFFER_S - 1
+    assert katalog.kurse_mit_stand("lh-1-inhaber") == ((notweg,), False)
+    assert len(gesehen) == 2
+    uhr.t += 1
+    # LearnHouse kennt die Kennung nicht (404): eine Antwort, kein Ausfall. Ebenso gepuffert.
+    for _ in range(2):
+        assert katalog.kurse_mit_stand("lh-1-inhaber") == ((notweg,), True)
+    assert len(gesehen) == 3
+    uhr.t += PUFFER_S
+    assert katalog.kurse_mit_stand("lh-1-inhaber") == ((notweg,), True)
+
+
+def test_kurse_mit_stand_ohne_learnhouse_und_fuer_personen() -> None:
+    katalog, _, _ = _katalog(_kurse(), einstellung_lesen(BASIS))
+    assert katalog.kurse_mit_stand("lh-1-inhaber") == ((Kurs(KURS, "Notwegkurs"),), True)
+    katalog, _, _ = _katalog(_kurse({"course_id": KURS_B, "titel": "B"}))
+    assert katalog.kurse_mit_stand("person-a") == ((Kurs(KURS_B, "B"),), True)
+    katalog, _, _ = _katalog(httpx.Response(503))
+    with pytest.raises(UebersichtWeg):  # Personen haben keinen Ersatz: der Ausfall bleibt eine Ausnahme
+        katalog.kurse_mit_stand("person-a")
+
+
 def test_ohne_learnhouse_nur_der_notweg() -> None:
     katalog, gesehen, _ = _katalog(_kurse(), einstellung_lesen(BASIS))
     assert katalog.kurse("lh-1-inhaber") == (Kurs(KURS, "Notwegkurs"),)

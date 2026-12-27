@@ -325,7 +325,8 @@ async function begriffeNachladen() {
   if (Array.isArray(r.daten.begriffe)) begriffeZeigen(r.daten.begriffe);
 }
 
-// Alle 2 s, solange eine Aufgabe bewertet wird; sonst nicht.
+// Alle 2 s, solange eine Aufgabe bewertet wird; sonst nicht. Bei 404 (Kurs entzogen, Sitzung unbekannt) endet die
+// Abfrage mit der Meldung; ein Ausfall (503) heilt sich selbst, sie fragt still weiter.
 function abfragePlanen() {
   if (z.abfrage !== null || !z.liste) return;
   if (!mussAbfragen(z.liste.aufgaben, z.liste.wartend) && z.kursabgabe?.zustand !== "laeuft") return;
@@ -337,6 +338,7 @@ function abfragePlanen() {
     const nr = neueAnfrage();
     const r = await api("GET", `/sitzungen/${t.session_id}/stand`);
     if (token !== z.token || !z.liste) return;
+    if (r.status === 404) { banner(listenMeldung(r.daten)); return; }
     const vorher = z.kursabgabe?.zustand;
     if (r.ok && standAnwenden(r.daten, nr)) {
       listeZeigen();

@@ -4438,6 +4438,61 @@ def test_gruppensitzung_bei_ausfall_503() -> None:
         client.app.beenden()
 
 
+def test_inhaber_bei_ausfall_503_fuer_kurse_aus_learnhouse() -> None:
+    """Der Notweg laeuft weiter; ein Kurs, den nur LearnHouse nennt, ist bei einem Ausfall nicht entzogen (404),
+    sondern nicht pruefbar (503), auch solange die Fehlanzeige gepuffert ist."""
+    lh, uhr = LearnHouse(), Uhr()
+    lh.kurse[ACTOR] = [{"course_id": KURS_P, "titel": "Kurs B"}]
+    lern = FakeLern({"learning_course_overview": lambda kw: _ueberblick(turn(course_id=kw["course_id"])),
+                     "learning_task_next": {"session": turn(course_id=KURS_P)}})
+    client, _, _ = bauen(lern, einstellung=E_LH, katalog=_katalog(lh, uhr))
+    neu, _, _ = bauen(lern, einstellung=E_LH, katalog=_katalog(lh, uhr))  # Sitzung nicht gemerkt
+    weg = {"fehler": "uebersicht_weg", "text": UEBERSICHT_WEG, "meldung": UEBERSICHT_WEG}
+    assert client.post(f"/lernen/api/kurse/{KURS_P}/oeffnen").status_code == 200
+    lh.weg = True
+    for sekunden in (60, 59):
+        uhr.t += sekunden
+        for r in (client.post(f"/lernen/api/sitzungen/{SID}/weiter"), neu.post(f"/lernen/api/sitzungen/{SID}/weiter"),
+                  client.post(f"/lernen/api/kurse/{KURS_P}/oeffnen")):
+            assert r.status_code == 503 and r.json() == weg
+    assert neu.post(f"/lernen/api/kurse/{KURS}/oeffnen").status_code == 200  # Notweg-Kurs
+    # LearnHouse antwortet wieder: mit dem Kurs geht es weiter, ohne ihn ist er entzogen, ebenso ohne die Kennung.
+    lh.weg = False
+    uhr.t += 1
+    assert client.post(f"/lernen/api/sitzungen/{SID}/weiter").status_code == 200
+    lh.kurse[ACTOR] = []
+    uhr.t += 60
+    assert client.post(f"/lernen/api/sitzungen/{SID}/weiter").status_code == 404
+    del lh.kurse[ACTOR]
+    uhr.t += 60
+    r = client.post(f"/lernen/api/sitzungen/{SID}/weiter")
+    assert r.status_code == 404 and r.json()["fehler"] == "kein_zugang"
+
+
+def test_gruppensitzung_des_inhabers_bei_ausfall_503() -> None:
+    lh, uhr = LearnHouse(), Uhr()
+    lh.kurse[ACTOR] = [{"course_id": KURS_P, "titel": "Kurs B"}]
+    laeufe = Laeufe({gruppen_lern_kennung(ACTOR, GID): SID_GA})
+    # Die Mitgliedschaft ist noch gepuffert (FakeGruppen antwortet), nur die Kursliste faellt aus.
+    client, _, _, _ = _gruppen_bruecke(laeufe, gruppen=FakeGruppen({ACTOR: MA}), katalog=_katalog(lh, uhr), actor=ACTOR)
+    stand = f"/lernen/api/sitzungen/{SID_GA}/stand"
+    try:
+        assert client.post(f"/lernen/api/gruppen/{GID}/oeffnen").status_code == 200
+        lh.weg = True
+        for sekunden in (60, 59):
+            uhr.t += sekunden
+            for r in (client.get(stand), client.post(f"/lernen/api/gruppen/{GID}/oeffnen")):
+                assert r.status_code == 503 and r.json()["fehler"] == "uebersicht_weg"
+        lh.weg = False
+        uhr.t += 1
+        assert client.get(stand).status_code == 200
+        lh.kurse[ACTOR] = []
+        uhr.t += 60
+        assert client.get(stand).status_code == 404
+    finally:
+        client.app.beenden()
+
+
 # ---- Beitreten und sofort ueber den Link kommen: die Uebergabe verwirft den Puffer dieser Person ----------------
 
 class Beitritt:

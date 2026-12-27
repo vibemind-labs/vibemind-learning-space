@@ -1443,10 +1443,10 @@ class Bruecke:
                 return kurs_id, int(gid)
         return None
 
-    def _kurse_von(self, actor: str) -> tuple[Kurs, ...]:
-        """Kurse dieser Kennung laut Katalog; 403 `kein_zugang` (entfernt), 503 `uebersicht_weg`."""
+    def _kurse_von(self, actor: str) -> tuple[tuple[Kurs, ...], bool]:
+        """(Kurse, vollstaendig) dieser Kennung laut Katalog; 403 `kein_zugang` (entfernt), 503 `uebersicht_weg`."""
         try:
-            return self._katalog.kurse(actor)
+            return self._katalog.kurse_mit_stand(actor)
         except KeinZugang:
             raise _Antwort(403, dict(_KEIN_ZUGANG)) from None
         except UebersichtWeg:
@@ -1454,13 +1454,15 @@ class Bruecke:
 
     def _kurs(self, actor: str, course_id: str) -> Kurs:
         """Ein Kurs aus der Liste dieser Kennung. Nicht in der Liste: 404 `kein_zugang`, fuer fremde und unbekannte
-        Kennungen gleich (nichts verraet, dass es den Kurs gibt); keine Kurskennung ebenfalls 404."""
+        Kennungen gleich (nichts verraet, dass es den Kurs gibt); keine Kurskennung ebenfalls 404. Fehlt er in einer
+        unvollstaendigen Liste (Inhaber bei einem Ausfall), 503."""
         norm = _uuid(course_id)
         if norm is None:
             raise _Antwort(404, {"meldung": UNBEKANNTER_KURS})
-        kurs = next((k for k in self._kurse_von(actor) if k.course_id == norm), None)
+        kurse, vollstaendig = self._kurse_von(actor)
+        kurs = next((k for k in kurse if k.course_id == norm), None)
         if kurs is None:
-            raise _Antwort(404, dict(_KEIN_ZUGANG))
+            raise _Antwort(404, dict(_KEIN_ZUGANG)) if vollstaendig else _Antwort(503, dict(_UEBERSICHT_WEG))
         return kurs
 
     def _sitzung(self, actor: str, sid: str) -> tuple[str, _Sitzung, dict[str, Any] | None]:
@@ -1484,13 +1486,12 @@ class Bruecke:
             self._flaeche_binden(bekannt)
             return norm, bekannt, None
         kurse: tuple[Kurs, ...] = ()
-        ausfall: _Antwort | None = None
+        vollstaendig = False
         try:
-            kurse = self._kurse_von(actor)
+            kurse, vollstaendig = self._kurse_von(actor)
         except _Antwort as antwort:
             if antwort.status != 503:
-                raise
-            ausfall = antwort  # erst Learning fragen: eine fremde Sitzung ist auch bei einem Ausfall 404
+                raise  # sonst erst Learning fragen: eine fremde Sitzung ist auch bei einem Ausfall 404
         try:
             turn = _turn(self._rufe(actor, "learning_task_next", "learning.task.next", session_id=norm))
         except LearningAbgelehnt:
@@ -1500,7 +1501,8 @@ class Bruecke:
         kurs = next((k for k in kurse if k.course_id == kurs_id), None)
         if kurs is None:
             # Fremder Kurs; ohne Kursuebersicht ist eine ungemerkte Sitzung nicht pruefbar.
-            raise ausfall or _Antwort(404, {"meldung": UNBEKANNTER_KURS})
+            raise (_Antwort(404, {"meldung": UNBEKANNTER_KURS}) if vollstaendig
+                   else _Antwort(503, dict(_UEBERSICHT_WEG)))
         task = _task(turn)
         liste = turn.get("ablauf") == "liste"
         # Im Listenkurs kommt die Nummer nur aus der Liste (oeffnen, weiter, passt), nie aus `completed + 1`.
@@ -2484,7 +2486,7 @@ class Bruecke:
     async def _r_kurse(self, request: Request) -> JSONResponse:
         actor = request.state.actor_id
         return await self._ausfuehren(
-            lambda: [{"course_id": k.course_id, "titel": k.titel} for k in self._kurse_von(actor)], ablauf=False)
+            lambda: [{"course_id": k.course_id, "titel": k.titel} for k in self._kurse_von(actor)[0]], ablauf=False)
 
     async def _r_oeffnen(self, request: Request) -> JSONResponse:
         course_id = request.path_params["course_id"]

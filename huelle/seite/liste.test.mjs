@@ -543,3 +543,18 @@ test("offene Seite: wird während des Sicherns der Kurs gewechselt, geht nichts 
   assert.equal(geoeffnet, 2);
   assert.equal(s.weiter(), 0);
 });
+
+for (const [status, meldung, zeigt] of [
+  [404, "Ihr Zugang zu diesem Kurs besteht nicht mehr. Öffnen Sie die Kursübersicht.", true],
+  [503, "Die Kursübersicht ist gerade nicht erreichbar. Bitte versuchen Sie es gleich noch einmal.", false],
+]) {
+  test(`offene Seite: ${status} auf den Stand ${zeigt ? "zeigt die Meldung und beendet die Abfrage" : "fragt still weiter"}`, async (t) => {
+    const kurs = listenBruecke({ weiter: () => [500, {}] });
+    const s = await seiteLaden(t, (methode, pfad) => (pfad.includes("/stand") ? [status, { meldung }] : kurs(methode, pfad)));
+    const abfragen = () => s.rufe.filter((r) => r.endsWith("/stand")).length;
+    await s.ruhe(150);
+    assert.equal(s.knoten.banner.textContent, zeigt ? meldung : "");
+    if (zeigt) assert.equal(abfragen(), 1);
+    else assert.ok(abfragen() > 3, `${abfragen()} Abfragen`);
+  });
+}

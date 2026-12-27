@@ -3,7 +3,8 @@
 Die Inhaber-Kennung des Notwegs (Telegram-Zugang, `LEARNING_HUELLE_ACTOR`) bekommt die Kurse aus LearnHouse
 (ihr eigenes Konto ist mit dieser Kennung verknuepft, die Kursuebersicht zeigt also alle Kurse) plus die
 Kursliste der Umgebung (`LEARNING_HUELLE_KURSE`). Antwortet LearnHouse nicht brauchbar, bleibt fuer sie nur
-die Liste der Umgebung: der Notweg haengt nie an LearnHouse. Jede andere Kennung fragt LearnHouse ueber die Dienstroute
+die Liste der Umgebung: der Notweg haengt nie an LearnHouse. Dass bei einem Ausfall Kurse fehlen koennen, meldet
+`kurse_mit_stand`. Jede andere Kennung fragt LearnHouse ueber die Dienstroute
 `GET /api/v1/learning/personen/{actor_id}/kurse` (Dienstschluessel im Kopf), mit 60 s Puffer je Kennung:
 eine entfernte Person verliert den Zugang also spaetestens 60 s nach dem Entfernen. Wer gerade beigetreten ist,
 wartet nicht darauf: eine gueltige Uebergabe verwirft den Puffer dieser Kennung (`verwerfen`). Ohne
@@ -54,7 +55,8 @@ class Katalog:
         self._http = http or httpx.Client(timeout=TIMEOUT_S, follow_redirects=False)
         self._uhr = uhr
         self._sperre = threading.Lock()
-        self._puffer: dict[str, tuple[float, tuple[Kurs, ...]]] = {}
+        # Kennung -> (Zeit, Kurse, vollstaendig); unvollstaendig ist nur der gepufferte Ausfall des Inhabers.
+        self._puffer: dict[str, tuple[float, tuple[Kurs, ...], bool]] = {}
         # Je Kennung gezaehlte `verwerfen`: eine Antwort auf eine Frage von davor kommt nicht mehr in den Puffer.
         self._verworfen: dict[str, int] = {}
 
@@ -65,37 +67,43 @@ class Katalog:
             self._puffer.pop(actor_id, None)
 
     def kurse(self, actor_id: str) -> tuple[Kurs, ...]:
+        return self.kurse_mit_stand(actor_id)[0]
+
+    def kurse_mit_stand(self, actor_id: str) -> tuple[tuple[Kurs, ...], bool]:
+        """(Kurse, vollstaendig). Unvollstaendig ist nur die Liste des Inhabers bei einem LearnHouse-Ausfall, auch
+        solange die Fehlanzeige gepuffert ist: ein fehlender Kurs ist dann nicht pruefbar, nicht entzogen."""
         if actor_id == self._e.actor_id:
             return self._kurse_inhaber()
         if not self._e.learnhouse_url:
             raise KeinZugang()
         return self._gepuffert(actor_id)
 
-    def _kurse_inhaber(self) -> tuple[Kurs, ...]:
+    def _kurse_inhaber(self) -> tuple[tuple[Kurs, ...], bool]:
         notweg = self._e.kurse
         if not self._e.learnhouse_url:
-            return notweg
+            return notweg, True
         try:
-            aus_learnhouse = self._gepuffert(self._e.actor_id)
-        except (KeinZugang, UebersichtWeg):
+            aus_learnhouse, vollstaendig = self._gepuffert(self._e.actor_id)
+        except (KeinZugang, UebersichtWeg) as fehler:
             # Auch den Fehlschlag 60 s puffern: sonst bremst ein toter LearnHouse jede Notweg-Anfrage.
+            # KeinZugang ist eine Antwort (die Kennung ist dort unbekannt), kein Ausfall.
+            aus_learnhouse, vollstaendig = (), isinstance(fehler, KeinZugang)
             with self._sperre:
-                self._puffer[self._e.actor_id] = (self._uhr(), ())
-            return notweg
+                self._puffer[self._e.actor_id] = (self._uhr(), aus_learnhouse, vollstaendig)
         bekannt = {k.course_id for k in aus_learnhouse}
-        return aus_learnhouse + tuple(k for k in notweg if k.course_id not in bekannt)
+        return aus_learnhouse + tuple(k for k in notweg if k.course_id not in bekannt), vollstaendig
 
-    def _gepuffert(self, actor_id: str) -> tuple[Kurs, ...]:
+    def _gepuffert(self, actor_id: str) -> tuple[tuple[Kurs, ...], bool]:
         jetzt = self._uhr()
         with self._sperre:
             gepuffert, verworfen = self._puffer.get(actor_id), self._verworfen.get(actor_id)
         if gepuffert is not None and jetzt - gepuffert[0] < PUFFER_S:
-            return gepuffert[1]
+            return gepuffert[1], gepuffert[2]
         kurse = self._abfragen(actor_id)
         with self._sperre:
             if verworfen == self._verworfen.get(actor_id):
-                self._puffer[actor_id] = (jetzt, kurse)
-        return kurse
+                self._puffer[actor_id] = (jetzt, kurse, True)
+        return kurse, True
 
     def _abfragen(self, actor_id: str) -> tuple[Kurs, ...]:
         url = f"{self._e.learnhouse_url}/api/v1/learning/personen/{quote(actor_id, safe='')}/kurse"

@@ -123,7 +123,8 @@ class Gruppen:
         self._uhr = uhr
         self._sperre = threading.Lock()
         self._puffer: dict[tuple[str, int], tuple[float, Mitgliedschaft]] = {}
-        # Je Person gezaehlte `verwerfen`: eine Antwort auf eine Frage von davor gilt nicht als frisch.
+        # Je Person gezaehlte `verwerfen`: eine Antwort auf eine Frage von davor gilt nicht als frisch und laesst
+        # einen Eintrag von danach stehen.
         self._verworfen: dict[str, int] = {}
 
     def verwerfen(self, actor: str) -> None:
@@ -148,11 +149,18 @@ class Gruppen:
             m = self._abfragen(actor, gruppe_id)
         except KeinMitglied:
             with self._sperre:
-                self._puffer.pop(schluessel, None)
+                if not self._ueberholt(schluessel, verworfen):
+                    self._puffer.pop(schluessel, None)
             raise
         with self._sperre:
-            self._puffer[schluessel] = (jetzt if verworfen == self._verworfen.get(actor) else -math.inf, m)
+            if not self._ueberholt(schluessel, verworfen):
+                self._puffer[schluessel] = (jetzt if verworfen == self._verworfen.get(actor) else -math.inf, m)
         return m
+
+    def _ueberholt(self, schluessel: tuple[str, int], verworfen: int | None) -> bool:
+        """Seit Beginn der Abfrage wurde verworfen und danach schon neu gepuffert (nur unter `_sperre`)."""
+        eintrag = self._puffer.get(schluessel)
+        return verworfen != self._verworfen.get(schluessel[0]) and eintrag is not None and eintrag[0] != -math.inf
 
     def gemerkt(self, actor: str, gruppe_id: int) -> Mitgliedschaft | None:
         with self._sperre:
