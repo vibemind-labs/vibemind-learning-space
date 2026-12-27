@@ -34,9 +34,10 @@ SELECT g.id AS gruppe, c.id AS kurs, c.public
   FROM learning_gruppe g JOIN course c ON c.id = g.course_id
  WHERE NOT c.published;
 
--- Wer eine Gruppe angelegt hat, ohne selbst Mitglied zu sein: sieht den Kurs nur noch als Admin oder Autor.
-SELECT g.id AS gruppe, g.course_id AS kurs, g.erstellt_von
-  FROM learning_gruppe g
+-- Wer eine Gruppe angelegt hat, ohne selbst Mitglied zu sein. Ist der Kurs nicht öffentlich oder nicht
+-- veröffentlicht, sieht die Person ihn nur noch als Admin oder Autor. Öffentliche Kurse bleiben sichtbar.
+SELECT g.id AS gruppe, g.course_id AS kurs, g.erstellt_von, c.published, c.public
+  FROM learning_gruppe g JOIN course c ON c.id = g.course_id
  WHERE NOT EXISTS (SELECT 1 FROM usergroupuser m
                     WHERE m.usergroup_id = g.usergroup_id AND m.user_id = g.erstellt_von);
 
@@ -67,9 +68,27 @@ Die SQL-Abfragen sind aus den Datenmodellen geschrieben und noch nicht gelaufen.
 1. **Fork** (`learnhouse-api`, `learnhouse-web`). Hängt an keinem anderen Schritt, keine Ergänzung der Datenbank.
    Danach die Dauer der Kursabfrage für eine Person mit vielen Kursen messen. Die Hülle wartet höchstens 5 Sekunden.
 2. **Hülle** am PC. Sie muss „anderswo erledigt“ kennen, bevor Learning es sendet. Mit dem alten Learning läuft sie.
-3. **Sicherung** der Learning-Datenbank.
-4. **Learning**: `learning-mcp`, `learning-worker` und `learning-api` anhalten, dann alle drei mit dem neuen Abbild
-   starten, zuerst `learning-api`.
+3. **Sicherung** der Learning-Datenbank **und der drei alten Abbilder**. `learning-api`, `learning-worker` und
+   `learning-mcp` haben in den Compose-Dateien keinen eigenen Abbildnamen. Das neue Abbild bekommt denselben Namen wie
+   das alte und nimmt ihn ihm weg. Darum vor dem Laden des neuen:
+
+   ```bash
+   for d in learning-api learning-worker learning-mcp; do
+     docker image tag "$(docker inspect --format '{{.Image}}' "$(dc ps -q $d)")" "vibemind-learning-claw-$d:vor-a1"
+   done
+   ```
+
+   `dc` steht hier und im Rückweg für den vollständigen Aufruf aus `deployment/compose.vm.yml`:
+
+   ```bash
+   dc() { docker compose -p vibemind-learning-claw --env-file learning.env \
+            -f deployment/compose.yml -f deployment/compose.vm.yml "$@"; }
+   ```
+
+4. **Learning**: `learning-mcp`, `learning-worker` und `learning-api` anhalten. Mit dem neuen Abbild zuerst nur
+   `learning-api` starten und **warten, bis er gesund ist**, dann `learning-worker`, dann `learning-mcp`.
+   `learning-worker` wartet nicht von selbst auf `learning-api`: Starten beide zugleich, spielen beide die Ergänzung
+   ein, und einer bricht ab.
    - Die Ergänzung 0023 spielt sich dabei **von selbst** ein: `learning-api` und `learning-worker` führen beim Start
      `migrate()` aus. Wer das neue Abbild startet, hat die Datenbank geändert.
    - Nie ein altes und ein neues Learning nebeneinander laufen lassen. Ein altes zählt weiter doppelt, ein alter Player
@@ -90,12 +109,23 @@ zurück, alt läuft wieder.
 3. Mit dem **neuen** Abbild auf 0022 zurück (Sicherung davor):
 
    ```bash
-   docker compose run --rm --no-deps learning-api python -c "import os; from alembic import command; from spaces.learning.deployment.migrate import _config; command.downgrade(_config(os.environ['LEARNING_DATABASE_URL']), '0022_werkstatt_code_regeln')"
+   dc run --rm --no-deps learning-api python -c "import os; from alembic import command; from spaces.learning.deployment.migrate import _config; command.downgrade(_config(os.environ['LEARNING_DATABASE_URL']), '0022_werkstatt_code_regeln')"
    ```
 
-4. Das vorige Abbild starten, zuerst `learning-api`.
+4. Den alten Abbildern ihren Namen zurückgeben, dann starten, wieder zuerst `learning-api` allein:
+
+   ```bash
+   for d in learning-api learning-worker learning-mcp; do
+     docker image tag "vibemind-learning-claw-$d:vor-a1" "vibemind-learning-claw-$d:latest"
+   done
+   dc up -d --no-build --no-deps learning-api   # warten, bis gesund, dann learning-worker, dann learning-mcp
+   ```
+
 5. **Hülle** erst jetzt zurück: Eine alte Hülle lehnt Listen mit dem neuen Zustand ab.
 6. **Fork** jederzeit.
+
+Der Python-Teil ist mit SQLite nachgestellt, die Docker-Befehle sind nur geschrieben und noch nie gelaufen. Vorher
+prüfen, ob die Abbilder auf dem Rechner wirklich `vibemind-learning-claw-<dienst>` heißen (`dc images`).
 
 Was dabei verloren geht: die gespeicherte Herkunft. Beim nächsten Einspielen wird sie neu abgeleitet, Sitzungen des
 Lern-Agenten gelten dann als `browser`. Antworten mit dem Vermerk „schon gezählt“ bleiben, wie sie sind. Listen, die
@@ -111,6 +141,8 @@ nur durch „anderswo erledigt“ zu Ende waren, sind wieder offen.
   Durchlauf. Der Bericht des alten erscheint nicht.
 - Eine Wiederholung vor der Fälligkeit wird gespeichert und angezeigt, ändert den Lernstand aber nicht. Das gilt auch
   zwischen Prüfung und Übung. Die Punkte einer Prüfung bleiben unberührt.
+- Wer eine Aufgabe erst falsch und am selben Tag richtig löst, sieht keinen steigenden Lernstand: Die zweite Antwort
+  liegt vor der Fälligkeit.
 - Ein fremder Kurs antwortet auf der Hülle mit 404 statt 403.
 - Fällt LearnHouse länger als 60 Sekunden aus, auch bei einem Neustart, pausieren laufende Sitzungen mit einer Meldung
   und gehen danach weiter. LearnHouse deshalb nicht neu starten, während gelernt wird.
@@ -127,8 +159,9 @@ nur durch „anderswo erledigt“ zu Ende waren, sind wieder offen.
 
 ## Bekannte Lücken, nicht Teil von A1
 
-- Die KI-Sperre des Inhaber-Zugangs geht auf, wenn LearnHouse ausfällt und in einem nur dort geführten Kurs eine
-  Prüfungsaufgabe offen ist. Das war vorher schon so.
+- Die KI-Sperre erkennt eine offene Prüfungsaufgabe nur in einer Sitzung, die die Hülle kennt. Kennt sie die Sitzung
+  nicht, etwa nach einem Neustart, fragt sie den Überblick, und der nennt nur Übungssitzungen. Fällt zusätzlich
+  LearnHouse aus, prüft sie beim Inhaber-Zugang auch die Kurse nicht, die nur dort stehen. Beides war vorher schon so.
 - Die Verwaltung im Fork prüft die Anmelderegel eines Anbieters (zum Beispiel zwei Faktoren) bei keiner Aktion. Auch das
   war vorher so. Vor einer Öffnung ins Internet beheben.
 - Der Flächen-Port der Hülle und die Medien des Players prüfen die Person, aber kein Kursrecht.
