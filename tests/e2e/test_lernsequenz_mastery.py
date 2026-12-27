@@ -140,12 +140,16 @@ def test_player_answers_count_for_the_person_in_the_token(tmp_path: Path, monkey
     body = {"checkpoint_id": "q1", "answer": {"selected": ["b"]}}
 
     as_learner = client.post(url, json=body, headers={"X-Learning-Person": person_token("lh-3-lernende", key=person_key)})
+    again = client.post(url, json=body, headers={"X-Learning-Person": person_token("lh-3-lernende", key=person_key)})
     anonymous = client.post(url, json=body)
     expired = client.post(url + "&p=" + person_token("lh-3-lernende", key=person_key, now=1_000.0), json=body)
     lernsequenz_routes._store.cache_clear()
     lernsequenz_routes._sessions.cache_clear()
 
     assert as_learner.status_code == 200 and as_learner.json()["mastery"]["counted"] is True
+    # Before it is due the same task is graded and stored again, but the player must not say it counts.
+    assert again.status_code == 200 and again.json()["correct"] == as_learner.json()["correct"]
+    assert again.json()["mastery"] == {"counted": False, "mastery_applied": False}
     assert anonymous.status_code == 200 and anonymous.json()["mastery"]["counted"] is True
     assert expired.status_code == 401 and expired.json()["code"] == "person_expired"
     with factory() as db:

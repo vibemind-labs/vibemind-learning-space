@@ -180,7 +180,8 @@ def _sessions():
 def _count_for_mastery(course_id: str, activity_id: str, reply: dict[str, Any], *, actor_id: str) -> dict[str, Any]:
     """Book the answer on the person (the shared default learner without a person token).
 
-    A booking failure never hides the answer's feedback.
+    `counted` is what the player tells the person: false when nothing was booked, and when the same
+    task was already counted and is not due again. A booking failure never hides the answer's feedback.
     """
     service = _sessions()
     if service is None:
@@ -195,7 +196,10 @@ def _count_for_mastery(course_id: str, activity_id: str, reply: dict[str, Any], 
     except Exception:
         logger.exception("lernsequenz_mastery_booking_failed")
         return {"counted": False}
-    return {"counted": booked is not None, "mastery_applied": bool(booked and booked["mastery_applied"])}
+    return {
+        "counted": booked is not None and not booked["already_counted"],
+        "mastery_applied": bool(booked and booked["mastery_applied"]),
+    }
 
 
 @router.post("/lernsequenz/{sequence_id}/tutor")
