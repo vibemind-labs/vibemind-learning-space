@@ -469,10 +469,34 @@ def _browser_antwort(service, course_id: str, actor_id: str) -> tuple[str, Answe
     )
 
 
-def test_gleichzeitige_antworten_ueber_zwei_wege_zaehlen_einmal(postgres_adaptive_session_store) -> None:
+def test_gleichzeitige_antworten_ueber_zwei_wege_zaehlen_einmal(
+    postgres_adaptive_session_store, monkeypatch
+) -> None:
+    """Without the lock both ways pass the gate before either has booked, and both count.
+
+    With it the second way cannot reach the gate, so the first one's wait runs out.
+    """
     factory, course_id, _ = postgres_adaptive_session_store
     service = _service(postgres_adaptive_session_store)
     aufgabe, antwort = _browser_antwort(service, course_id, "zwei-wege")
+    # Another task of the same concept first: the mastery row exists, so a missing lock shows as
+    # a second evidence and not as a primary key conflict on that row.
+    andere = 1 if aufgabe != "activity-1" else 2
+    service.record_sequence_answer(
+        actor_id="zwei-wege", course_id=course_id, activity_id=f"activity-{andere}",
+        selected=[f"correct-{andere}"])
+    assert _anzahl_evidenz(factory, course_id) == 1
+    am_tor, zaehlt = threading.Barrier(2), service._zaehlt
+
+    def zaehlt_und_wartet(*args, **kwargs) -> bool:
+        ergebnis = zaehlt(*args, **kwargs)
+        try:
+            am_tor.wait(timeout=3)
+        except threading.BrokenBarrierError:
+            pass
+        return ergebnis
+
+    monkeypatch.setattr(service, "_zaehlt", zaehlt_und_wartet)
 
     fehler = _gleichzeitig(
         lambda: service.answer(antwort),
@@ -481,7 +505,7 @@ def test_gleichzeitige_antworten_ueber_zwei_wege_zaehlen_einmal(postgres_adaptiv
             selected=[antwort.answer["choice_id"]]),
     )
 
-    assert fehler == [] and _anzahl_evidenz(factory, course_id) == 1
+    assert fehler == [] and _anzahl_evidenz(factory, course_id) == 2  # the other task and this one
 
 
 def test_gleichzeitige_erste_player_antworten_teilen_eine_sitzung(postgres_adaptive_session_store) -> None:

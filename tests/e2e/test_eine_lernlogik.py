@@ -301,6 +301,25 @@ def test_pruefung_behaelt_ihre_punkte(tmp_path: Path) -> None:
     engine.dispose()
 
 
+def test_nach_der_pruefung_zaehlt_die_uebung_erst_ab_der_faelligkeit(tmp_path: Path) -> None:
+    engine, factory, kurs = _store(tmp_path)
+    uhr = Uhr()
+    service = AdaptiveSessionService(factory, clock=uhr)
+    turn = service.start(SessionStartCommand(
+        course_id=kurs, actor_id=P, mode="exam", blueprint={"item_count": 1}))
+    aufgabe = _aufgabe(factory, turn)
+    pruefung = _antworten(service, turn)
+    assert pruefung.audit.mastery_applied is True
+    vorher = _beherrschung(factory)
+
+    assert _player(service, kurs, aufgabe, "x")["already_counted"] is True
+    assert _beherrschung(factory) == vorher
+    assert service.current(turn.session_id, actor_id=P).summary.score == 1.0  # the exam keeps its points
+    uhr.t += timedelta(days=1)
+    assert _player(service, kurs, aufgabe)["mastery_applied"] is True
+    engine.dispose()
+
+
 def test_vorschau_verspricht_keinen_lernstand_der_nicht_kommt(tmp_path: Path) -> None:
     engine, factory, kurs = _store(tmp_path)
     uhr = Uhr()

@@ -6,6 +6,7 @@ queue, but nothing could decide it, so the learner's mastery was never credited.
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -17,6 +18,7 @@ from spaces.learning.services.adaptive_engine.models import (
     LearningReviewDecision,
     LearningReviewItem,
     MasteryEvidence,
+    ReviewSchedule,
 )
 from spaces.learning.services.adaptive_engine.session_service import SessionStartCommand
 from spaces.learning.services.adaptive_engine.session_service import (
@@ -100,10 +102,14 @@ def test_an_override_needs_a_score_between_0_and_1(held) -> None:
 
 @pytest.fixture()
 def zweimal(tmp_path: Path):
-    """The same rubric task twice in one session; `antworten(accepted)` answers the current one."""
+    """The same rubric task twice in one session; `antworten(accepted)` answers the current one.
+
+    The service's clock stands still until a test moves `antworten.uhr[0]`.
+    """
     engine, factory, course_id = _open_item_store(tmp_path)
     stub = _RubricStub(accepted=False)
-    service = AdaptiveSessionService(factory, rubric_evaluator=stub)
+    uhr = [datetime(2026, 12, 1, 8, 0, tzinfo=timezone.utc)]
+    service = AdaptiveSessionService(factory, clock=lambda: uhr[0], rubric_evaluator=stub)
     offen = [service.start(SessionStartCommand(
         course_id=course_id, actor_id="learner-1", mode="training", blueprint={"max_attempts": 2}))]
 
@@ -116,6 +122,7 @@ def zweimal(tmp_path: Path):
         )))
         return offen[-1]
 
+    antworten.uhr = uhr
     yield service, factory, antworten
     engine.dispose()
 
@@ -163,6 +170,36 @@ def test_gehaltene_antwort_nach_gezaehlter_wartet_weiter_auf_den_menschen(zweima
     review_id = service.pending_reviews()[0]["review_id"]
     ergebnis = service.resolve_review(review_id, reviewer_id="reviewer-1", decision="confirm")
     assert ergebnis["already_counted"] is True and _belege(factory) == 1
+
+
+def test_vor_der_faelligkeit_gegeben_zaehlt_auch_bei_spaeter_entscheidung_nicht(zweimal) -> None:
+    service, factory, antworten = zweimal
+    antworten(False)
+    review_id = service.pending_reviews()[0]["review_id"]
+    assert antworten(True).audit.mastery_applied is True  # due after one day
+
+    antworten.uhr[0] += timedelta(days=2)
+    ergebnis = service.resolve_review(review_id, reviewer_id="reviewer-1", decision="confirm")
+
+    assert ergebnis["mastery_applied"] is False and ergebnis["already_counted"] is True
+    assert _belege(factory) == 1
+
+
+def test_nach_der_faelligkeit_gegeben_zaehlt_bei_spaeter_entscheidung(zweimal) -> None:
+    service, factory, antworten = zweimal
+    antworten(True)  # due after one day
+    antworten.uhr[0] += timedelta(days=2)
+    antworten(False)
+    review_id = service.pending_reviews()[0]["review_id"]
+
+    antworten.uhr[0] += timedelta(days=5)
+    ergebnis = service.resolve_review(review_id, reviewer_id="reviewer-1", decision="confirm")
+
+    assert ergebnis["mastery_applied"] is True and ergebnis["already_counted"] is False
+    assert _belege(factory) == 2
+    with factory() as db:  # the next date is planned from the decision, not from the answer
+        faellig = db.scalar(select(ReviewSchedule.due_at)).replace(tzinfo=timezone.utc)
+    assert faellig == antworten.uhr[0] + timedelta(days=3)
 
 
 def test_die_entscheidung_sperrt_nur_ihren_eintrag_bevor_sie_den_lernstand_liest(held, monkeypatch) -> None:

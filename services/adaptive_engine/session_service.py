@@ -9,7 +9,7 @@ from uuid import UUID, uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from sqlalchemy import func, select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, aliased
 
 from spaces.learning.services.adaptive_engine.darstellung import bewertungshinweis, fall_und_vorlage
 from spaces.learning.services.adaptive_engine.eligibility import (
@@ -561,20 +561,24 @@ class AdaptiveSessionService:
         Take it before the first read of the learning state: under READ COMMITTED the reads after
         it see what the previous holder wrote. No model call may run while it is held.
 
-        Lock order: a session row being answered comes before this lock, the player's own session
-        row after it. That cannot block in a circle: the player's attempts are answered in the
-        transaction that creates them, so nothing answering that row gets as far as this lock.
+        Lock order: a session row being answered (`answer`, `bestaetigen`) and the review item being
+        decided (`resolve_review`) come before this lock, the player's own session row after it.
+        That cannot block in a circle: the player's attempts are answered in the transaction that
+        creates them, so nothing answering that row gets as far as this lock, and `resolve_review`
+        locks no session row at all.
         """
         if db.get_bind().dialect.name == "postgresql":
             db.execute(select(func.pg_advisory_xact_lock(func.hashtextextended(f"{actor_id}|{course_id}", 0))))
 
     def _zaehlt(self, db: Session, *, actor_id: str, attempt: LearningAttempt, now: datetime) -> bool:
-        """Whether an answer to this attempt's task counts for the person's mastery at `now`.
+        """Whether an answer given to this attempt's task at `now` counts for the person's mastery.
 
         The first counted answer to a task (person, course, activity id: in any session and course
         revision) counts; the next one counts from the earliest due date of the task's concepts.
         An answer held for a person is not counted yet. To book, hold `_lernstand_sperren`.
         """
+        # The stable id of the task; the item id changes with every course revision.
+        aufgabe = aliased(AdaptiveItem)
         gezaehlt = db.scalar(
             select(MasteryEvidence.id)
             .join(LearningEvaluation, LearningEvaluation.id == MasteryEvidence.evaluation_id)
@@ -585,7 +589,8 @@ class AdaptiveSessionService:
             .where(
                 LearningSession.actor_id == actor_id,
                 LearningSession.course_id == attempt.course_id,
-                AdaptiveItem.activity_id == self._activity_id(db, attempt),
+                AdaptiveItem.activity_id
+                == select(aufgabe.activity_id).where(aufgabe.id == attempt.item_id).scalar_subquery(),
             )
             .limit(1)
         )
@@ -609,11 +614,6 @@ class AdaptiveSessionService:
                 return True
         return False
 
-    @staticmethod
-    def _activity_id(db: Session, attempt: LearningAttempt) -> str | None:
-        """The task's stable id; the item id changes with every course revision."""
-        return db.scalar(select(AdaptiveItem.activity_id).where(AdaptiveItem.id == attempt.item_id))
-
     def _vorlaeufig(
         self,
         db: Session,
@@ -631,9 +631,10 @@ class AdaptiveSessionService:
         """
         werte = {key: state or MasteryState() for key, (_, state) in stand.items()}
         ids = {concept_id: key for key, (concept_id, _) in stand.items()}
-        versuche = db.scalars(
-            select(LearningAttempt)
+        versuche = db.execute(
+            select(LearningAttempt, AdaptiveItem.activity_id)
             .join(LearningSession, LearningSession.id == LearningAttempt.session_id)
+            .join(AdaptiveItem, AdaptiveItem.id == LearningAttempt.item_id)
             .where(
                 LearningSession.course_id == course_id,
                 LearningSession.actor_id == actor_id,
@@ -645,9 +646,9 @@ class AdaptiveSessionService:
             .order_by(LearningAttempt.selected_at, LearningAttempt.ordinal)
         ).all()
         betroffen: set[str] = set()
-        aufgaben: set[str | None] = set()
+        aufgaben: set[str] = set()
         now = self._aware_now()
-        for attempt in versuche:
+        for attempt, aufgabe in versuche:
             neueste = db.scalars(
                 select(LearningVorbewertung)
                 .where(LearningVorbewertung.attempt_id == attempt.id)
@@ -662,7 +663,6 @@ class AdaptiveSessionService:
                 or neueste.confidence is None
             ):
                 continue
-            aufgabe = self._activity_id(db, attempt)
             if aufgabe in aufgaben or not self._zaehlt(db, actor_id=actor_id, attempt=attempt, now=now):
                 continue
             concept_ids = db.scalars(
@@ -1440,8 +1440,9 @@ class AdaptiveSessionService:
         """A person confirms or overrides a held AI evaluation.
 
         The AI evaluation stays as evidence; a "manual" evaluation with the person's
-        score is added, mastery is credited from it (unless the same task was counted in the
-        meantime and is not due again) and the review is resolved.
+        score is added, mastery is credited from it (unless the same task was already counted
+        and was not due again when it was answered) and the review is resolved. The next
+        review date is planned from the decision.
         """
         if decision not in {"confirm", "override"}:
             raise ValueError("review decision must be confirm or override")
@@ -1468,7 +1469,13 @@ class AdaptiveSessionService:
             self._lernstand_sperren(
                 db, actor_id=session_row.actor_id, course_id=session_row.course_id
             )
-            zaehlt = self._zaehlt(db, actor_id=session_row.actor_id, attempt=attempt, now=now)
+            # When it was answered decides, not when the person got to it.
+            zaehlt = self._zaehlt(
+                db,
+                actor_id=session_row.actor_id,
+                attempt=attempt,
+                now=self._aware(response.created_at),
+            )
             human = LearningEvaluation(
                 id=str(uuid4()),
                 response_id=ai.response_id,
