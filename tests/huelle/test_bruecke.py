@@ -1114,6 +1114,53 @@ def test_unlesbare_offene_pruefungen_bleibt_gesperrt(wert: Any) -> None:
     assert sperre.gesperrt() is True
 
 
+def _mit_ruhender_pruefung() -> tuple[MitPruefungen, FakeLern, TestClient, Sperre]:
+    """Gemerkte Pruefung, die laut Turn noch laeuft, die Learning aber nicht mehr als offen nennt (24 h ohne Antwort)."""
+    welt = MitPruefungen(None, turn_b(mode="training"))
+    welt.pruefungen[KURS] = [OFFEN_X1]
+    lern = welt.lern()
+    client, sperre, _ = bauen(lern, einstellung=E2)
+    assert client.post(f"/lernen/api/kurse/{KURS_B}/oeffnen").status_code == 200
+    assert sperre.gesperrt() is True and SID_X1 in client.app._sitzungen
+    welt.pruefungen[KURS] = []
+    lern.antworten["learning_task_next"] = lambda kw: (
+        {"session": _turn_in(SID_X1, TASK_X1)} if kw["session_id"] == SID_X1 else welt.next(kw))
+    return welt, lern, client, sperre
+
+
+def test_gemerkte_ruhende_pruefung_sperrt_nicht_mehr() -> None:
+    welt, _, client, sperre = _mit_ruhender_pruefung()
+    assert client.post(f"/lernen/api/sitzungen/{SID_B}/weiter").status_code == 200
+    assert sperre.gesperrt() is False
+    # Geht sie weiter, nennt Learning sie wieder: die KI ist wieder zu.
+    welt.pruefungen[KURS] = [OFFEN_X1]
+    assert client.post(f"/lernen/api/sitzungen/{SID_B}/weiter").status_code == 200
+    assert sperre.gesperrt() is True
+
+
+@pytest.mark.parametrize("fall", ["weg", "abgelehnt", "ohne_feld", "unlesbar", "ohne_modus"])
+def test_gemerkte_pruefung_ohne_klare_auskunft_bleibt_gesperrt(fall: str) -> None:
+    welt, lern, client, sperre = _mit_ruhender_pruefung()
+    normal = lern.antworten["learning_course_overview"]
+    gefragt = []
+
+    def ueberblick(kw: dict[str, Any]) -> dict[str, Any]:
+        gefragt.append(kw["course_id"])
+        if len(gefragt) > 1 or fall == "ohne_modus":
+            return normal(kw)  # nur die Frage nach der gemerkten Pruefung scheitert
+        if fall in ("weg", "abgelehnt"):
+            raise LearningWeg("x") if fall == "weg" else LearningAbgelehnt("x", "session_access_denied")
+        return _ueberblick(None) if fall == "ohne_feld" else {**_ueberblick(None), "offene_pruefungen": "x"}
+
+    lern.antworten["learning_course_overview"] = ueberblick
+    if fall == "ohne_modus":
+        naechste = lern.antworten["learning_task_next"]
+        lern.antworten["learning_task_next"] = lambda kw: (
+            {"session": _turn_in(SID_X1, TASK_X1, mode=None)} if kw["session_id"] == SID_X1 else naechste(kw))
+    assert client.post(f"/lernen/api/sitzungen/{SID_B}/weiter").status_code == 200
+    assert sperre.gesperrt() is True
+
+
 def test_ueberblick_des_eigenen_kurses_weg_bleibt_gesperrt() -> None:
     welt = MitPruefungen(None, turn_b(mode="training"))
     lern = welt.lern()
@@ -3808,6 +3855,8 @@ def test_im_ueberblick_gefundene_pruefung_von_a_gibt_b_nicht_frei(pruefkurs: str
 
     def ueberblick_mit(kw: dict[str, Any]) -> dict[str, Any]:
         offen = [OFFEN_X1] if welt["a_prueft"] and (lern.akteure[-1], kw["course_id"]) == (PA, pruefkurs) else []
+        if welt["b_modus"] == "exam" and (lern.akteure[-1], kw["course_id"]) == (PB, KURS_P):
+            offen = [{"session_id": SID_PB, "task_id": TASK_1}]
         return {**(ueberblick(kw) if kw["course_id"] == KURS_P else _ueberblick(None)), "offene_pruefungen": offen}
 
     def next_(kw: dict[str, Any]) -> dict[str, Any]:

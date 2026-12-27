@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from uuid import uuid4
 
@@ -7,6 +8,7 @@ import pytest
 from pydantic import ValidationError
 from sqlalchemy import create_engine, event, select
 from sqlalchemy.orm import sessionmaker
+from sqlalchemy.orm.attributes import set_committed_value
 
 from spaces.learning.bridge.dispatcher import InMemoryReceiptStore, LearningDispatcher
 from spaces.learning.contracts.events import LearningToolName
@@ -24,6 +26,7 @@ from spaces.learning.services.adaptive_engine.models import (
 )
 from spaces.learning.services.adaptive_engine.session_service import (
     AdaptiveSessionService,
+    AnswerCommand,
     SessionStartCommand,
     herkunft_von,
 )
@@ -442,6 +445,51 @@ def test_ueberblick_nennt_offene_pruefung_ohne_freigegebene_fassung(tmp_path: Pa
     ueberblick = service.ueberblick(course_id=course_id, actor_id=ACTOR)
     assert ueberblick["course_revision"] is None
     assert [e["session_id"] for e in ueberblick["offene_pruefungen"]] == [pruefung.session_id]
+    engine.dispose()
+
+
+def test_pruefung_ohne_aktivitaet_seit_24_stunden_gilt_nicht_als_offen(tmp_path: Path) -> None:
+    engine, factory, course_id, _ = _build(tmp_path)
+    jetzt = [datetime(2026, 12, 1, 8, 0, tzinfo=timezone.utc)]
+    service = AdaptiveSessionService(factory, clock=lambda: jetzt[0])
+    turn = service.start(SessionStartCommand(
+        course_id=course_id, actor_id=ACTOR, mode="exam", blueprint={"item_count": 2}))
+
+    def offen() -> list[str]:
+        ueberblick = service.ueberblick(course_id=course_id, actor_id=ACTOR)
+        return [e["session_id"] for e in ueberblick["offene_pruefungen"]]
+
+    jetzt[0] += timedelta(hours=24) - timedelta(seconds=1)
+    assert offen() == [turn.session_id]
+    # Eine Antwort ist Aktivitaet: die Frist beginnt neu. Lesen zaehlt nicht.
+    service.answer(AnswerCommand(session_id=turn.session_id, actor_id=ACTOR,
+                                 expected_session_revision=turn.session_revision, answer={"choice_id": "a"}))
+    jetzt[0] += timedelta(hours=24) - timedelta(seconds=1)
+    service.current(turn.session_id, actor_id=ACTOR)
+    assert offen() == [turn.session_id]
+    jetzt[0] += timedelta(seconds=1)
+    assert offen() == []
+    # Die Pruefung selbst bleibt, wie sie ist; wer weitermacht, sperrt wieder.
+    assert service.current(turn.session_id, actor_id=ACTOR).state == "active"
+    engine.dispose()
+
+
+@pytest.mark.parametrize("wert", [None, "unlesbar"])
+def test_pruefung_ohne_lesbaren_zeitpunkt_gilt_als_offen(tmp_path: Path, wert: object) -> None:
+    engine, factory, course_id, _ = _build(tmp_path)
+    service = AdaptiveSessionService(factory)
+    pruefung = _start_mode(service, course_id, 2, "exam", "browser")
+
+    def ohne_zeitpunkt(row: LearningSession, context: object) -> None:
+        del context
+        set_committed_value(row, "updated_at", wert)
+
+    event.listen(LearningSession, "load", ohne_zeitpunkt)
+    try:
+        offen = service.ueberblick(course_id=course_id, actor_id=ACTOR)["offene_pruefungen"]
+    finally:
+        event.remove(LearningSession, "load", ohne_zeitpunkt)
+    assert [e["session_id"] for e in offen] == [pruefung.session_id]
     engine.dispose()
 
 

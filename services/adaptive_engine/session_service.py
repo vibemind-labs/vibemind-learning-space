@@ -3,7 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 from dataclasses import asdict, dataclass, replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Callable, Literal, Protocol, cast
 from uuid import UUID, uuid4
 
@@ -84,6 +84,9 @@ _SCHON_GEZAEHLT = "already_counted"
 # From this score an answer is booked as successful (review date, misconceptions) and does the
 # same task in the person's other open lists.
 _GELUNGEN_AB = 0.65
+# An exam nobody answered for this long no longer counts as open for the Huelle's AI lock (operator's
+# choice): one abandoned in the browser cannot be resumed there and would stay "active" for good.
+_PRUEFUNG_RUHT_NACH = timedelta(hours=24)
 
 
 # The way a session was started from; every way resumes only its own sessions.
@@ -793,8 +796,11 @@ class AdaptiveSessionService:
         """The person's exams with an open task in the course, started any way and on any revision.
 
         `session` of the overview never names an exam (`resume`), but the Huelle keeps its AI shut
-        while one is open and has to find those it does not remember, e.g. after a restart.
+        while one is open and has to find those it does not remember, e.g. after a restart. An exam
+        without a start or an answer for `_PRUEFUNG_RUHT_NACH` is left out; the exam itself stays.
+        Without a readable time it counts as open.
         """
+        seit = self._aware_now() - _PRUEFUNG_RUHT_NACH
         rows = db.scalars(
             select(LearningSession)
             .where(
@@ -808,7 +814,8 @@ class AdaptiveSessionService:
         return [
             {"session_id": row.id, "task_id": attempt.item_id}
             for row in rows
-            if (attempt := self._current_attempt(db, row)) is not None
+            if (not isinstance(row.updated_at, datetime) or self._aware(row.updated_at) > seit)
+            and (attempt := self._current_attempt(db, row)) is not None
         ]
 
     def current(self, session_id: str, *, actor_id: str) -> SessionTurn:

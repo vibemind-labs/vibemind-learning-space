@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
@@ -16,7 +17,7 @@ from spaces.learning.huelle.sperre import Sperre
 from spaces.learning.services.adaptive_engine.session_service import (
     AdaptiveSessionService, AnswerCommand, SessionStartCommand,
 )
-from spaces.learning.tests.e2e.test_eine_lernlogik import P, _store
+from spaces.learning.tests.e2e.test_eine_lernlogik import P, Uhr, _store
 from spaces.learning.tests.huelle.test_bruecke import FakePenEcho, als
 
 
@@ -76,6 +77,35 @@ def test_offene_pruefung_haelt_die_sperre_nach_neustart(tmp_path: Path, herkunft
             answer={"choice_id": "y"}))
         assert client.post(f"/lernen/api/kurse/{kurs}/oeffnen").status_code == 200
         assert sperre.gesperrt() is False
+    finally:
+        client.app.beenden()
+        engine.dispose()
+
+
+def test_abgebrochene_pruefung_gibt_die_ki_nach_24_stunden_frei(tmp_path: Path) -> None:
+    engine, factory, kurs = _store(tmp_path)
+    uhr = Uhr()
+    service = AdaptiveSessionService(factory, clock=uhr)
+    pruefung = service.start(SessionStartCommand(
+        course_id=kurs, actor_id=P, mode="exam", blueprint={"item_count": 2}, herkunft="browser"))
+    client, sperre = _huelle(service, kurs)
+    try:
+        r = client.post(f"/lernen/api/kurse/{kurs}/oeffnen")
+        assert r.status_code == 200 and sperre.gesperrt() is True
+        weiter = f"/lernen/api/sitzungen/{r.json()['turn']['session_id']}/weiter"
+        uhr.t += timedelta(hours=23)
+        assert client.post(weiter).status_code == 200
+        assert sperre.gesperrt() is True
+        # Die laufende Huelle hat die Pruefung noch gemerkt.
+        uhr.t += timedelta(hours=1)
+        assert client.post(weiter).status_code == 200
+        assert sperre.gesperrt() is False
+        # Wird sie doch fortgesetzt, sperrt sie wieder.
+        service.answer(AnswerCommand(
+            session_id=pruefung.session_id, actor_id=P, expected_session_revision=pruefung.session_revision,
+            answer={"choice_id": "y"}))
+        assert client.post(weiter).status_code == 200
+        assert sperre.gesperrt() is True
     finally:
         client.app.beenden()
         engine.dispose()

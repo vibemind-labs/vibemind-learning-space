@@ -167,9 +167,13 @@ nur durch „anderswo erledigt“ zu Ende waren, sind wieder offen.
   bis zur nächsten solchen Aktion dieser Person. Aktionen anderer Personen finden die Prüfung vorher nicht.
 - Fällt LearnHouse aus, sperrt beim Inhaber-Zugang die nächste Aktion nach Ablauf des Puffers (60 s). Frei wird die KI
   erst mit einer weiteren Aktion, wenn die Kursliste wieder vollständig ist.
-- Eine im Browser abgebrochene Prüfung endet nie von selbst und lässt sich dort nicht fortsetzen. Sobald ihre Person auf
-  der Fläche übt, bleibt die KI für alle gesperrt. Vor dem Ausrollen lesend zählen, wie viele Prüfungen offen stehen
-  (Abfrage oben: `mode = 'exam'`, `state = 'active'`), und klären, wann eine als beendet gilt.
+- Eine im Browser abgebrochene Prüfung endet nie von selbst und lässt sich dort nicht fortsetzen. Für die KI-Sperre gilt
+  sie 24 Stunden nach dem Start oder der letzten Antwort nicht mehr als offen (Festlegung des Betreibers); die Prüfung
+  selbst bleibt unverändert gespeichert. Bis dahin ist die KI für alle zu, sobald ihre Person auf der Fläche übt. Frei
+  wird sie nach Ablauf der Frist mit der nächsten Aktion aus dem Punkt oben, wenn sonst nichts sperrt.
+- Als Aktivität zählen nur der Start und jede Antwort, nicht das Ansehen und nicht eine zwischengespeicherte Zeichnung.
+  Wer eine Prüfung nach mehr als 24 Stunden fortsetzt, sperrt die KI deshalb erst mit der nächsten Antwort wieder
+  dauerhaft.
 - Die Verwaltung im Fork prüft die Anmelderegel eines Anbieters (zum Beispiel zwei Faktoren) bei keiner Aktion. Auch das
   war vorher so. Vor einer Öffnung ins Internet beheben.
 - Der Flächen-Port der Hülle und die Medien des Players prüfen die Person, aber kein Kursrecht.

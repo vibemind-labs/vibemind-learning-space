@@ -1927,7 +1927,8 @@ class Bruecke:
         geprueft. Ungemerkte Pruefungen (etwa nach einem Neustart) nennt der Ueberblick jedes Kurses dieser
         Person, auch neben einer bekannten Uebung; scheitert er oder ist die Kursliste unvollstaendig,
         bleibt es gesperrt. Die Pruefung von `sitzung` selbst zaehlt nicht: nach ihrer Abgabe ist die KI
-        frei, bis `weiter` die naechste Aufgabe zeigt.
+        frei, bis `weiter` die naechste Aufgabe zeigt. Eine Pruefung ohne Aktivitaet seit 24 Stunden sperrt
+        nicht mehr (Learning entscheidet das, siehe `_pruefung_ruht`).
         """
         for andere_sid, andere in list(self._sitzungen.items()):
             if andere is sitzung or andere.gruppe is not None:
@@ -1952,7 +1953,7 @@ class Bruecke:
                 if neu != andere.aufgabe_id or nummer != andere.nummer:
                     andere.auf_flaeche = False
                 andere.aufgabe_id, andere.nummer = neu, nummer
-            if task is not None and _sperrt(turn):
+            if task is not None and _sperrt(turn) and not self._pruefung_ruht(andere, turn):
                 self._sperre.offen(task["id"])
                 return
         # Nur Solo-Durchlaeufe: der Ueberblick unten fragt unter der Kennung der Person, nie unter einer Gruppen-Kennung.
@@ -2008,6 +2009,22 @@ class Bruecke:
             self._sperre.unbekannt()
             return
         self._sperre.frei()
+
+    def _pruefung_ruht(self, sitzung: _Sitzung, turn: dict[str, Any]) -> bool:
+        """Nennt Learning diese gemerkte, noch laufende Pruefung nicht mehr als offen? Ohne klare Auskunft (Ausfall,
+        Ablehnung, aelteres Learning ohne das Feld, Turn ohne Modus) nein: sie sperrt weiter."""
+        if turn.get("mode") != "exam":
+            return False
+        try:
+            ueberblick = self._rufe(
+                sitzung.actor, "learning_course_overview", "learning.course.overview",
+                course_id=sitzung.kurs.course_id, payload={"herkunft": HERKUNFT},
+            )
+            return "offene_pruefungen" in ueberblick and \
+                sitzung.sid not in {sid for sid, _ in _offene_pruefungen(ueberblick)}
+        except (LearningWeg, LearningAbgelehnt) as fehler:
+            log.warning("Offene Pruefung nicht nachgefragt: %s", _typ(fehler))
+            return False
 
     def _pruefungen_merken(self, kurs: Kurs, actor: str, pruefungen: list[tuple[str, str]]) -> None:
         """Offene Pruefungen merken: die Sperre gilt fuer alle, `_frei` liest sie danach auch fuer andere Personen."""
