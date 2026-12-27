@@ -25,7 +25,7 @@ from typing import Any
 from urllib.parse import parse_qs
 
 from .einstellung import Einstellung
-from .gruppe import GRUPPE_WEG
+from .gruppe import GRUPPE_WEG, Gruppen
 from .katalog import KEIN_ZUGANG_MEHR, Katalog, KeinZugang, UebersichtWeg
 from .person import PERSON_COOKIE, PERSON_GUELTIG, person_aus_cookie, person_cookie
 from .uebergabe import uebergabe_lesen
@@ -188,12 +188,19 @@ class _Tor:
 
 
 class Weiche(_Tor):
-    """Seiten-Port: Zugang, Seite und API unter `/lernen/`; alles andere 404."""
+    """Seiten-Port: Zugang, Seite und API unter `/lernen/`; alles andere 404.
 
-    def __init__(self, einstellung: Einstellung, seite_app: App, api_app: App) -> None:
+    `katalog` und `gruppen` sind dieselben Objekte wie in der Bruecke: eine gueltige Uebergabe verwirft darin den
+    Puffer ihrer Person. Wer gerade einem Kurs oder einer Gruppe beigetreten ist, kommt so sofort hinein.
+    """
+
+    def __init__(self, einstellung: Einstellung, seite_app: App, api_app: App, *,
+                 katalog: Katalog | None = None, gruppen: Gruppen | None = None) -> None:
         super().__init__(einstellung, einstellung.erlaubte_hosts)
         self._seite = seite_app
         self._api = api_app
+        self._katalog = katalog
+        self._gruppen = gruppen
         self._herkuenfte = frozenset(h.lower() for h in einstellung.seiten_herkuenfte)
 
     def _origin_eigen(self, scope: Scope) -> bool:
@@ -220,6 +227,12 @@ class Weiche(_Tor):
         except ValueError:
             await _text(send, 403, ABGELAUFEN)
             return
+        # Nur nach der Pruefung des Links, und nie fuer den Inhaber: sein Puffer haelt auch den Fehlschlag, damit ein
+        # toter LearnHouse den Notweg nicht bremst.
+        if actor_id != self._e.actor_id:
+            for puffer in (self._katalog, self._gruppen):
+                if puffer is not None:
+                    puffer.verwerfen(actor_id)
         wert = person_cookie(self._e.dienst_schluessel, actor_id)
         # course_id ist eine kanonische UUID (vom Leser geprueft) und damit URL-sicher, die Gruppe nur Ziffern.
         ziel = f"/lernen/?kurs={course_id}" if course_id else "/lernen/"
@@ -289,9 +302,9 @@ class FlaechenWeiche(_Tor):
 
     Ein Personen-Cookie gilt hier nur, solange der Katalog die Person kennt (derselbe Katalog mit 60-s-Puffer
     wie die Bruecke): eine aus LearnHouse entfernte Person (KeinZugang) bekommt 403, auch fuer den
-    Websocket-Aufbau. Ist LearnHouse nicht erreichbar (UebersichtWeg), geht sie durch: ein Ausfall bricht
-    laufende Arbeit nicht ab (wie gemerkte Sitzungen der Seite). Der Notweg (Zugangscookie, Inhaber) fragt
-    den Katalog nicht. Ohne Katalog gilt hier nur der Notweg.
+    Websocket-Aufbau. Ist LearnHouse nicht erreichbar (UebersichtWeg), geht sie durch: Geschriebenes
+    soll bei einem Ausfall nicht verloren gehen (die Seite ist strenger: 503 nach dem Puffer). Der Notweg
+    (Zugangscookie, Inhaber) fragt den Katalog nicht. Ohne Katalog gilt hier nur der Notweg.
     """
 
     def __init__(self, einstellung: Einstellung, durchreicher_app: App, katalog: Katalog | None = None) -> None:

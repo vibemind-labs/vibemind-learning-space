@@ -101,7 +101,9 @@ def _bauen(einstellung: Einstellung) -> tuple[Weiche, FlaechenWeiche, Bruecke]:
         ki_gleichzeitig=einstellung.ki_gleichzeitig,
     )
     flaeche = FlaechenWeiche(einstellung, durchreicher, katalog)
-    return Weiche(einstellung, seite_app(einstellung), bruecke), flaeche, bruecke
+    # Dieselben Puffer auch fuer die Seiten-Weiche: eine gueltige Uebergabe verwirft darin die ihrer Person.
+    seiten = Weiche(einstellung, seite_app(einstellung), bruecke, katalog=katalog, gruppen=gruppen)
+    return seiten, flaeche, bruecke
 
 
 def uvicorn_settings(host: str, port: int) -> dict[str, object]:

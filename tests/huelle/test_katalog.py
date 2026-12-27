@@ -189,3 +189,31 @@ def test_kennung_wird_in_der_url_kodiert() -> None:
     katalog, gesehen, _ = _katalog(_kurse())
     assert katalog.kurse("lh:1.person") == ()
     assert gesehen[0].url.raw_path == b"/api/v1/learning/personen/lh%3A1.person/kurse"
+
+
+def test_verwerfen_nur_diese_kennung() -> None:
+    katalog, gesehen, _ = _katalog(_kurse({"course_id": KURS_B, "titel": "B"}))
+    katalog.kurse("person-a")
+    katalog.kurse("person-b")
+    katalog.verwerfen("person-a")
+    katalog.verwerfen("person-unbekannt")
+    katalog.kurse("person-b")
+    assert len(gesehen) == 2  # der fremde Puffer bleibt
+    katalog.kurse("person-a")
+    katalog.kurse("person-a")
+    assert len(gesehen) == 3  # einmal frisch, dann wieder gepuffert
+
+
+def test_verwerfen_waehrend_einer_laufenden_abfrage() -> None:
+    # Die Seite fragt noch mit dem alten Stand, waehrend die Uebergabe verwirft: der alte Stand wird nicht gepuffert.
+    antworten = [_kurse(), _kurse({"course_id": KURS_B, "titel": "B"})]
+
+    def antwort(request: httpx.Request) -> httpx.Response:
+        if len(antworten) == 2:
+            katalog.verwerfen("person-a")
+        return antworten.pop(0)
+
+    katalog, gesehen, _ = _katalog(antwort)
+    assert katalog.kurse("person-a") == ()
+    assert katalog.kurse("person-a") == (Kurs(KURS_B, "B"),)
+    assert len(gesehen) == 2

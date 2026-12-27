@@ -610,6 +610,39 @@ def test_uebergabe_andere_gruppenwerte_werden_ignoriert() -> None:
                           query=b"gruppe=7")) == "/lernen/"
 
 
+class FakePuffer:
+    def __init__(self) -> None:
+        self.verworfen: list[str] = []
+
+    def verwerfen(self, actor: str) -> None:
+        self.verworfen.append(actor)
+
+
+def test_gueltige_uebergabe_verwirft_den_puffer_dieser_person() -> None:
+    import time
+
+    katalog, gruppen = FakePuffer(), FakePuffer()
+    nie = Aufzeichner("nie", [])
+    seiten = Weiche(E_GRUPPEN, nie, nie, katalog=katalog, gruppen=gruppen)  # type: ignore[arg-type]
+    # Ungueltig, abgelaufen, fremdes Label, Notweg-Link: nichts wird verworfen.
+    for pfad in ("uebergabe/muell", f"uebergabe/{_uebergabe_token('lh-1-person-a', KURS_B, ablauf=int(time.time()) - 1)}",
+                 f"uebergabe/{person_cookie(SCHLUESSEL, 'lh-1-person-a')}", f"zugang/{_gut()}"):
+        _anfrage(seiten, f"/lernen/{pfad}")
+    # Der Inhaber behaelt seinen Puffer (auch den gepufferten Fehlschlag des Notwegs).
+    assert _start(_anfrage(seiten, f"/lernen/uebergabe/{_uebergabe_token('lh-1-test', KURS_B)}"))["status"] == 200
+    assert katalog.verworfen == gruppen.verworfen == []
+    assert _start(_anfrage(seiten, f"/lernen/uebergabe/{_uebergabe_token('lh-1-person-a', KURS_B)}"))["status"] == 200
+    assert katalog.verworfen == gruppen.verworfen == ["lh-1-person-a"]
+
+
+def test_server_teilt_katalog_und_gruppen_mit_der_seiten_weiche() -> None:
+    from spaces.learning.huelle.server import build_apps
+
+    seiten, flaeche = build_apps(E_GRUPPEN)
+    assert seiten._katalog is not None and seiten._katalog is seiten._api._katalog is flaeche._katalog
+    assert seiten._gruppen is not None and seiten._gruppen is seiten._api._gruppen
+
+
 def test_gruppen_aus_ohne_einstellung_404() -> None:
     kopf = f"{_person('lh-1-person-a')}"
     for einstellung in (E_LH, E):  # ohne Abgleich-Einstellung bzw. ganz ohne LearnHouse

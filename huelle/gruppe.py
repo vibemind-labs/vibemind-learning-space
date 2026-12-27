@@ -19,6 +19,7 @@ import base64
 import hashlib
 import hmac
 import logging
+import math
 import re
 import threading
 import time
@@ -109,6 +110,7 @@ class Gruppen:
 
     `frisch=True` fragt am Puffer vorbei (Nachpruefung offener Verbindungen). `gemerkt` liefert die letzte
     bestaetigte Mitgliedschaft, egal wie alt: bei einem LearnHouse-Ausfall darf eine bekannte Person weiterarbeiten.
+    `verwerfen` laesst den Puffer einer Person sofort ablaufen (gueltige Uebergabe); `gemerkt` bleibt davon unberuehrt.
     """
 
     def __init__(
@@ -121,17 +123,27 @@ class Gruppen:
         self._uhr = uhr
         self._sperre = threading.Lock()
         self._puffer: dict[tuple[str, int], tuple[float, Mitgliedschaft]] = {}
+        # Je Person gezaehlte `verwerfen`: eine Antwort auf eine Frage von davor gilt nicht als frisch.
+        self._verworfen: dict[str, int] = {}
+
+    def verwerfen(self, actor: str) -> None:
+        """Alle Gruppen genau dieser Person: die naechste Frage geht an LearnHouse. Schluessel ist immer die Kennung
+        der Person; die abgeleiteten Gruppen-Lernkennungen (`gruppen_lern_kennung`) gehen nur an Learning."""
+        with self._sperre:
+            self._verworfen[actor] = self._verworfen.get(actor, 0) + 1
+            for schluessel, (_, m) in self._puffer.items():
+                if schluessel[0] == actor:
+                    self._puffer[schluessel] = (-math.inf, m)
 
     def mitglied(self, actor: str, gruppe_id: int, *, frisch: bool = False) -> Mitgliedschaft:
         if not _gueltige_gruppe(gruppe_id) or not isinstance(actor, str) or not actor:
             raise KeinMitglied()
         schluessel = (actor, gruppe_id)
         jetzt = self._uhr()
-        if not frisch:
-            with self._sperre:
-                gepuffert = self._puffer.get(schluessel)
-            if gepuffert is not None and jetzt - gepuffert[0] < PUFFER_S:
-                return gepuffert[1]
+        with self._sperre:
+            gepuffert, verworfen = self._puffer.get(schluessel), self._verworfen.get(actor)
+        if not frisch and gepuffert is not None and jetzt - gepuffert[0] < PUFFER_S:
+            return gepuffert[1]
         try:
             m = self._abfragen(actor, gruppe_id)
         except KeinMitglied:
@@ -139,7 +151,7 @@ class Gruppen:
                 self._puffer.pop(schluessel, None)
             raise
         with self._sperre:
-            self._puffer[schluessel] = (jetzt, m)
+            self._puffer[schluessel] = (jetzt if verworfen == self._verworfen.get(actor) else -math.inf, m)
         return m
 
     def gemerkt(self, actor: str, gruppe_id: int) -> Mitgliedschaft | None:

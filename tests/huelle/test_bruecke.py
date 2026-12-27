@@ -412,14 +412,14 @@ def test_oeffnen_erneuert_unbekannte_penecho_sitzung_einmal() -> None:
     assert penecho.namen() == ["sitzung", "aufgabe_setzen", "vergessen", "sitzung", "aufgabe_setzen"]
 
 
-def test_unbekannter_kurs_404_fremder_kurs_403() -> None:
-    # Teil B: ein Kurs ausserhalb der eigenen Liste ist kein Zugang (403); keine Kurskennung bleibt 404.
+def test_unbekannter_kurs_404_fremder_kurs_404() -> None:
+    # Ein Kurs ausserhalb der eigenen Liste ist 404 `kein_zugang`; keine Kurskennung bleibt 404.
     lern = FakeLern({})
     client, _, _ = bauen(lern)
     kein_zugang = {"fehler": "kein_zugang", "text": KEIN_ZUGANG_MEHR, "meldung": KEIN_ZUGANG_MEHR}
     for r in (client.post(f"/lernen/api/kurse/{FREMD}/oeffnen"), client.post(f"/lernen/api/kurse/{FREMD}/neu"),
               client.get(f"/lernen/api/kurse/{FREMD}/bewertung"), client.get(f"/lernen/api/notizen?course_id={FREMD}")):
-        assert r.status_code == 403 and r.json() == kein_zugang
+        assert r.status_code == 404 and r.json() == kein_zugang
     assert client.post("/lernen/api/kurse/kein-uuid/oeffnen").status_code == 404
     assert client.get("/lernen/api/notizen").status_code == 404
     assert lern.aufrufe == []
@@ -3569,15 +3569,17 @@ def test_uebersicht_weg_503() -> None:
     assert lern.aufrufe == []
 
 
-def test_fremder_kurs_403() -> None:
+def test_fremder_kurs_404() -> None:
     lh = LearnHouse()
     lern = _person_lern()
     client, _, _ = bauen(lern, einstellung=E_LH, katalog=_katalog(lh), actor="lh-1-person-a")
     kein_zugang = {"fehler": "kein_zugang", "text": KEIN_ZUGANG_MEHR, "meldung": KEIN_ZUGANG_MEHR}
-    # KURS ist der Kurs des Notwegs, aber nicht in der Liste von person-a.
-    for r in (client.post(f"/lernen/api/kurse/{KURS}/oeffnen"), client.post(f"/lernen/api/kurse/{KURS}/neu"),
-              client.get(f"/lernen/api/kurse/{KURS}/bewertung")):
-        assert r.status_code == 403 and r.json() == kein_zugang
+    # KURS ist der Kurs des Notwegs, aber nicht in der Liste von person-a; FREMD gibt es nirgends. Beide Antworten
+    # sind gleich: nichts verraet, dass es den fremden Kurs gibt.
+    for kurs in (KURS, FREMD):
+        for r in (client.post(f"/lernen/api/kurse/{kurs}/oeffnen"), client.post(f"/lernen/api/kurse/{kurs}/neu"),
+                  client.get(f"/lernen/api/kurse/{kurs}/bewertung")):
+            assert r.status_code == 404 and r.json() == kein_zugang
     assert lern.aufrufe == []
     # Eine Sitzung, die Learning person-a in einem fremden Kurs nennt, bleibt unsichtbar.
     lern2 = FakeLern({"learning_task_next": {"session": turn(course_id=KURS)}})
@@ -3662,14 +3664,18 @@ def test_frei_entfernte_person_sperrt_die_ki_nicht_fuer_alle() -> None:
     assert sperre.gesperrt() is True
 
 
-def test_learnhouse_weg_gemerkte_sitzung_laeuft_ungemerkte_503() -> None:
+def test_learnhouse_weg_gemerkte_sitzung_bis_zum_ende_des_puffers() -> None:
     lern, a, _, lh, uhr, _ = _zwei_personen()
     assert a.post(f"/lernen/api/kurse/{KURS_P}/oeffnen").status_code == 200
     lh.weg = True
-    uhr.t += 60
-    r = a.post(f"/lernen/api/sitzungen/{SID_PA}/weiter")
-    assert r.status_code == 200, r.text
+    uhr.t += 59
+    assert a.post(f"/lernen/api/sitzungen/{SID_PA}/weiter").status_code == 200
     assert a.post(f"/lernen/api/sitzungen/{SID_PA}/hinweis").json() == {"hinweis": "Denken Sie an X."}
+    uhr.t += 1
+    vorher = len(lern.aufrufe)
+    for r in (a.post(f"/lernen/api/sitzungen/{SID_PA}/weiter"), a.post(f"/lernen/api/sitzungen/{SID_PA}/hinweis")):
+        assert r.status_code == 503 and r.json()["fehler"] == "uebersicht_weg"
+    assert len(lern.aufrufe) == vorher
     # Nicht gemerkt (Huelle neu gestartet): Learning kennt As Sitzung, der Kurs ist aber nicht pruefbar -> 503.
     neu, _, _ = bauen(lern, einstellung=E_LH, katalog=_katalog(lh, uhr), actor=PA)
     r = neu.post(f"/lernen/api/sitzungen/{SID_PA}/weiter")
@@ -3678,9 +3684,28 @@ def test_learnhouse_weg_gemerkte_sitzung_laeuft_ungemerkte_503() -> None:
     assert SID_PA not in neu.app._sitzungen
     # Eine fremde oder unbekannte Sitzung bleibt 404 (Learning lehnt sie fuer A ab).
     assert neu.post(f"/lernen/api/sitzungen/{SID_X}/weiter").status_code == 404
+    # LearnHouse antwortet wieder: die Sitzung geht sofort weiter, sie war nie vergessen.
+    lh.weg = False
+    assert a.post(f"/lernen/api/sitzungen/{SID_PA}/weiter").status_code == 200
 
 
-def test_gemerkte_sitzung_kurs_aus_der_liste_gefallen_403() -> None:
+def test_ausfall_der_kursliste_macht_die_ki_nicht_frei() -> None:
+    lern, a, _, lh, uhr, sperre = _zwei_personen()
+    assert a.post(f"/lernen/api/kurse/{KURS_P}/oeffnen").status_code == 200
+    lh.weg = True
+    uhr.t += 60
+    sperre.offen("pruefungsaufgabe")
+    # Die Sitzungsroute endet vor der Sperre, und auch eine Hintergrundarbeit gibt nichts frei.
+    assert a.post(f"/lernen/api/sitzungen/{SID_PA}/weiter").status_code == 503
+    assert sperre.gesperrt() is True
+    a.app._frei(a.app._sitzungen[SID_PA])
+    assert sperre.gesperrt() is True
+    lh.weg = False
+    assert a.post(f"/lernen/api/sitzungen/{SID_PA}/weiter").status_code == 200
+    assert sperre.gesperrt() is False
+
+
+def test_gemerkte_sitzung_kurs_aus_der_liste_gefallen_404() -> None:
     lern, a, _, lh, uhr, _ = _zwei_personen()
     assert a.post(f"/lernen/api/kurse/{KURS_P}/oeffnen").status_code == 200
     lh.kurse[PA] = [{"course_id": KURS, "titel": "Anderer Kurs"}]  # noch Mitglied, Kurs P nicht mehr
@@ -3688,8 +3713,8 @@ def test_gemerkte_sitzung_kurs_aus_der_liste_gefallen_403() -> None:
     vorher = len(lern.aufrufe)
     kein_zugang = {"fehler": "kein_zugang", "text": KEIN_ZUGANG_MEHR, "meldung": KEIN_ZUGANG_MEHR}
     for r in (a.post(f"/lernen/api/sitzungen/{SID_PA}/weiter"), a.post(f"/lernen/api/sitzungen/{SID_PA}/hinweis"),
-              a.post(f"/lernen/api/kurse/{KURS_P}/oeffnen")):
-        assert r.status_code == 403 and r.json() == kein_zugang
+              a.get(f"/lernen/api/sitzungen/{SID_PA}/stand"), a.post(f"/lernen/api/kurse/{KURS_P}/oeffnen")):
+        assert r.status_code == 404 and r.json() == kein_zugang
     assert len(lern.aufrufe) == vorher
 
 
@@ -4004,10 +4029,12 @@ def test_eigene_dokumente_je_person(tmp_path) -> None:
 from spaces.learning.huelle.anordnung import gruppen_raster, mappen_bereiche, mappen_kopf, mappen_ursprung  # noqa: E402
 from spaces.learning.huelle.bruecke import gruppen_lern_kennung  # noqa: E402
 from spaces.learning.huelle.gruppe import (  # noqa: E402
-    GRUPPE_VOLL, GRUPPE_WEG, KEIN_MITGLIED, GruppeWeg, KeinMitglied, Mitgliedschaft, person_kennung,
+    GRUPPE_VOLL, GRUPPE_WEG, KEIN_MITGLIED, GruppeWeg, Gruppen, KeinMitglied, Mitgliedschaft, person_kennung,
 )
 from spaces.learning.huelle.katalog import UebersichtWeg  # noqa: E402
 from spaces.learning.huelle.penecho_mcp import felder  # noqa: E402
+
+from .test_weiche import _uebergabe_token  # noqa: E402
 
 GID = 7
 SID_GA = "99999999-9999-4999-8999-999999999991"
@@ -4110,14 +4137,14 @@ class Laeufe:
 
 def _gruppen_bruecke(laeufe: Laeufe, *, gruppen: FakeGruppen | None = None, abgleich: FakeAbgleich | None = None,
                      penecho: FakePenEcho | None = None, kursende: Any = None, actor: str = PA,
-                     kennung: str | None = KA, bewerter: Any = None,
+                     kennung: str | None = KA, bewerter: Any = None, katalog: Katalog | None = None,
                      ) -> tuple[TestClient, FakePenEcho, FakeAbgleich, FakeGruppen]:
     """`kennung`: Flaechen-Kennung des Tabs (Kopf X-Lernflaeche); die Gruppenflaeche gibt es nur mit ihr."""
     penecho = penecho or FakePenEcho()
     abgleich = abgleich or FakeAbgleich(penecho.aufrufe)
     gruppen = gruppen or FakeGruppen()
     bruecke = Bruecke(E_LH, laeufe.lern, penecho, Sperre(), httpx.Client(transport=httpx.MockTransport(_api_leer)),  # type: ignore[arg-type]
-                      kursende, katalog=_katalog(LearnHouse()), gruppen=gruppen, abgleich=abgleich,
+                      kursende, katalog=katalog or _katalog(LearnHouse()), gruppen=gruppen, abgleich=abgleich,
                       bewerter=bewerter)
     client = als(TestClient(bruecke), actor)
     if kennung is not None:
@@ -4341,6 +4368,152 @@ def test_kein_mitglied_403() -> None:
         assert len(laeufe.lern.aufrufe) == vorher
     finally:
         client.app.beenden()
+
+
+def test_gruppe_ohne_kursrecht_404() -> None:
+    """Mitglied der Gruppe, aber der Kurs fehlt in der Kursliste: 404, ohne Learning, Platz oder Flaeche."""
+    lh = LearnHouse()
+    lh.kurse[PA] = [{"course_id": KURS, "titel": "Anderer Kurs"}]
+    laeufe = Laeufe({gruppen_lern_kennung(PA, GID): SID_GA})
+    client, penecho, _, _ = _gruppen_bruecke(laeufe, katalog=_katalog(lh))
+    try:
+        r = client.post(f"/lernen/api/gruppen/{GID}/oeffnen")
+        assert r.status_code == 404
+        assert r.json() == {"fehler": "kein_zugang", "text": KEIN_ZUGANG_MEHR, "meldung": KEIN_ZUGANG_MEHR}
+        assert laeufe.lern.aufrufe == [] and penecho.aufrufe == []
+        lh.weg = True  # Kursliste nicht lesbar: 503, nicht mehr der Gruppenname als Titel
+        client2, penecho2, _, _ = _gruppen_bruecke(laeufe, katalog=_katalog(lh))
+        r = client2.post(f"/lernen/api/gruppen/{GID}/oeffnen")
+        client2.app.beenden()
+        assert r.status_code == 503 and r.json()["fehler"] == "uebersicht_weg"
+        assert laeufe.lern.aufrufe == [] and penecho2.aufrufe == []
+    finally:
+        client.app.beenden()
+
+
+def test_gruppensitzung_kursrecht_entzogen_404(tmp_path) -> None:
+    """Weiter Mitglied der Gruppe, der Kurs faellt waehrend der Sitzung weg: nach dem Puffer 404, auch nach einem
+    Neustart der Huelle."""
+    lh, uhr = LearnHouse(), Uhr()
+    laeufe = Laeufe({gruppen_lern_kennung(PA, GID): SID_GA})
+    kursende = tmp_path / "kursende.json"
+    client, _, _, _ = _gruppen_bruecke(laeufe, katalog=_katalog(lh, uhr), kursende=kursende)
+    try:
+        assert client.post(f"/lernen/api/gruppen/{GID}/oeffnen").status_code == 200
+        assert set(lh.anfragen) == {PA}  # nie die Gruppen-Kennung: unter ihr liegt kein Puffer
+        lh.kurse[PA] = []
+        uhr.t += 59
+        assert client.get(f"/lernen/api/sitzungen/{SID_GA}/stand").status_code == 200
+        uhr.t += 1
+        neu, _, _, _ = _gruppen_bruecke(laeufe, katalog=_katalog(lh, uhr), kursende=kursende)
+        neu.app.beenden()
+        assert neu.app._sitzungen == {} and neu.app._gesetzt  # die Gruppensitzung kommt aus der Datei
+        vorher = len(laeufe.lern.aufrufe)
+        for c in (client, neu):
+            r = c.get(f"/lernen/api/sitzungen/{SID_GA}/stand")
+            assert r.status_code == 404 and r.json()["fehler"] == "kein_zugang"
+        assert len(laeufe.lern.aufrufe) == vorher
+    finally:
+        client.app.beenden()
+
+
+def test_gruppensitzung_bei_ausfall_503() -> None:
+    lh, uhr = LearnHouse(), Uhr()
+    laeufe = Laeufe({gruppen_lern_kennung(PA, GID): SID_GA})
+    client, _, _, gruppen = _gruppen_bruecke(laeufe, katalog=_katalog(lh, uhr))
+    try:
+        assert client.post(f"/lernen/api/gruppen/{GID}/oeffnen").status_code == 200
+        gruppen.weg = True  # `Gruppen` selbst puffert 60 s; hier ist der Puffer zu Ende
+        vorher = len(laeufe.lern.aufrufe)
+        r = client.get(f"/lernen/api/sitzungen/{SID_GA}/stand")
+        assert r.status_code == 503 and r.json() == {"meldung": GRUPPE_WEG}
+        gruppen.weg, lh.weg = False, True
+        uhr.t += 60
+        r = client.get(f"/lernen/api/sitzungen/{SID_GA}/stand")
+        assert r.status_code == 503 and r.json()["fehler"] == "uebersicht_weg"
+        assert len(laeufe.lern.aufrufe) == vorher
+        lh.weg = False
+        assert client.get(f"/lernen/api/sitzungen/{SID_GA}/stand").status_code == 200
+    finally:
+        client.app.beenden()
+
+
+# ---- Beitreten und sofort ueber den Link kommen: die Uebergabe verwirft den Puffer dieser Person ----------------
+
+class Beitritt:
+    """LearnHouse mit beiden Dienstrouten: Kursliste je Person und Mitgliedschaft in Gruppe GID."""
+
+    def __init__(self) -> None:
+        self.kurse: dict[str, list[str]] = {PA: [], PB: []}
+        self.mitglieder: set[str] = set()
+        self.anfragen: list[tuple[str, str]] = []
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        teile = request.url.path.split("/")
+        if teile[4] == "personen":
+            self.anfragen.append(("kurse", teile[5]))
+            kurse = [{"course_id": k, "titel": "Kurs B"} for k in self.kurse[teile[5]]]
+            return httpx.Response(200, json={"kurse": kurse})
+        self.anfragen.append(("gruppe", teile[7]))
+        if teile[7] not in self.mitglieder:
+            return httpx.Response(404)
+        return httpx.Response(200, json={"mitglied": True, "offen": True, "course_id": KURS_P,
+                                         "gruppe_name": "Mathe 9b", "anzeigename": "Anna A."})
+
+
+def _mit_uebergabe(lern: Any) -> tuple[Beitritt, TestClient, TestClient, Bruecke]:
+    """Weiche und Bruecke mit gemeinsamem Katalog und gemeinsamen Gruppen wie im Server; Browser von A und B."""
+    lh, uhr = Beitritt(), Uhr()  # die Uhr steht: ohne Uebergabe laeuft kein Puffer ab
+    http = httpx.Client(transport=httpx.MockTransport(lh))
+    e = dataclasses.replace(E_LH, abgleich_url="http://abgleich.test", abgleich_schluessel="a" * 40)
+    katalog, gruppen = Katalog(e, http, uhr=uhr), Gruppen(e.learnhouse_url, SCHLUESSEL, http, uhr=uhr)
+    penecho = FakePenEcho()
+    bruecke = Bruecke(e, lern, penecho, Sperre(), httpx.Client(transport=httpx.MockTransport(_api_leer)),  # type: ignore[arg-type]
+                      katalog=katalog, gruppen=gruppen, abgleich=FakeAbgleich(penecho.aufrufe))
+
+    async def seite(scope: dict[str, Any], receive: Any, send: Any) -> None:
+        raise AssertionError("Seite nicht gefragt")
+
+    weiche = Weiche(e, seite, bruecke, katalog=katalog, gruppen=gruppen)
+    a, b = (_browser(weiche, f"{PERSON_COOKIE}={person_cookie(SCHLUESSEL, p)}") for p in (PA, PB))
+    return lh, a, b, bruecke
+
+
+def test_beitreten_uebergabe_sofort_oeffnen_200() -> None:
+    lh, a, b, bruecke = _mit_uebergabe(_person_lern())
+    try:
+        for browser in (a, b):
+            assert browser.get("/lernen/api/kurse").json() == []  # Liste gepuffert, noch ohne den Kurs
+        lh.kurse[PA] = lh.kurse[PB] = [KURS_P]  # beide treten bei
+        assert a.post(f"/lernen/api/kurse/{KURS_P}/oeffnen").status_code == 404
+        # Ein ungueltiger Link verwirft nichts.
+        assert a.get("/lernen/uebergabe/muell").status_code == 403
+        assert a.get(f"/lernen/uebergabe/{_uebergabe_token(PA, KURS_P, ablauf=1)}").status_code == 403
+        assert a.post(f"/lernen/api/kurse/{KURS_P}/oeffnen").status_code == 404
+        assert lh.anfragen == [("kurse", PA), ("kurse", PB)]
+        # Der gueltige Link verwirft genau den Puffer von A.
+        assert a.get(f"/lernen/uebergabe/{_uebergabe_token(PA, KURS_P)}").status_code == 200
+        assert a.post(f"/lernen/api/kurse/{KURS_P}/oeffnen").status_code == 200
+        assert b.post(f"/lernen/api/kurse/{KURS_P}/oeffnen").status_code == 404
+        assert lh.anfragen == [("kurse", PA), ("kurse", PB), ("kurse", PA)]
+    finally:
+        bruecke.beenden()
+
+
+def test_gruppe_beitreten_uebergabe_sofort_oeffnen_200() -> None:
+    laeufe = Laeufe({gruppen_lern_kennung(PA, GID): SID_GA})
+    lh, a, _, bruecke = _mit_uebergabe(laeufe.lern)
+    try:
+        assert a.get("/lernen/api/kurse").json() == []
+        assert a.post(f"/lernen/api/gruppen/{GID}/oeffnen").status_code == 403
+        lh.mitglieder.add(PA)
+        lh.kurse[PA] = [KURS_P]
+        assert a.post(f"/lernen/api/gruppen/{GID}/oeffnen").status_code == 404  # Kursliste noch gepuffert
+        assert a.get(f"/lernen/uebergabe/{_uebergabe_token(PA, KURS_P)}?gruppe={GID}").status_code == 200
+        r = a.post(f"/lernen/api/gruppen/{GID}/oeffnen")
+        assert r.status_code == 200 and r.json()["turn"]["session_id"] == SID_GA
+    finally:
+        bruecke.beenden()
 
 
 def test_ohne_gruppen_einstellung_404() -> None:

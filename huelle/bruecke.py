@@ -1453,29 +1453,20 @@ class Bruecke:
             raise _Antwort(503, dict(_UEBERSICHT_WEG)) from None
 
     def _kurs(self, actor: str, course_id: str) -> Kurs:
-        """Ein Kurs aus der Liste dieser Kennung; keine Kurskennung 404, nicht in der Liste 403."""
+        """Ein Kurs aus der Liste dieser Kennung. Nicht in der Liste: 404 `kein_zugang`, fuer fremde und unbekannte
+        Kennungen gleich (nichts verraet, dass es den Kurs gibt); keine Kurskennung ebenfalls 404."""
         norm = _uuid(course_id)
         if norm is None:
             raise _Antwort(404, {"meldung": UNBEKANNTER_KURS})
         kurs = next((k for k in self._kurse_von(actor) if k.course_id == norm), None)
         if kurs is None:
-            raise _Antwort(403, dict(_KEIN_ZUGANG))
+            raise _Antwort(404, dict(_KEIN_ZUGANG))
         return kurs
-
-    def _kurse_der_sitzung(self, actor: str) -> tuple[Kurs, ...] | None:
-        """Fuer Sitzungsrouten: eine entfernte Person 403; ist LearnHouse gerade weg, None (eine schon
-        geoeffnete eigene Sitzung laeuft weiter, Learning prueft den Besitz)."""
-        try:
-            return self._katalog.kurse(actor)
-        except KeinZugang:
-            raise _Antwort(403, dict(_KEIN_ZUGANG)) from None
-        except UebersichtWeg:
-            log.warning("Kursuebersicht weg, Sitzung ohne Kurspruefung")
-            return None
 
     def _sitzung(self, actor: str, sid: str) -> tuple[str, _Sitzung, dict[str, Any] | None]:
         """Sitzung dieser Kennung aus dem Speicher; sonst einmal `learning_task_next` (als diese Kennung)
-        lesen und den Kurs pruefen. Eine Sitzung einer anderen Kennung ist unsichtbar (404)."""
+        lesen und den Kurs pruefen. Eine Sitzung einer anderen Kennung ist unsichtbar (404). Auch eine laufende
+        Sitzung braucht den Kurs in der Liste: entzogen 404, LearnHouse weg 503, beides erst nach dem 60-s-Puffer."""
         norm = _uuid(sid)
         if norm is None:
             raise _Antwort(404, {"meldung": UNBEKANNTER_KURS})
@@ -1483,30 +1474,33 @@ class Bruecke:
         if bekannt is not None and bekannt.actor != actor:
             raise _Antwort(404, {"meldung": UNBEKANNTER_KURS})
         if bekannt is not None and bekannt.gruppe is not None:
-            # Gruppensitzung: die Mitgliedschaft (60 s gepuffert) ersetzt die Kurspruefung des Katalogs.
             self._mitglied_der_sitzung(actor, bekannt)
             self._flaeche_binden(bekannt)
             return norm, bekannt, None
         if bekannt is None and (gemerkt := self._gemerkte_gruppensitzung(actor, norm)) is not None:
             return self._gruppensitzung_wieder(actor, norm, *gemerkt)
-        kurse = self._kurse_der_sitzung(actor)
         if bekannt is not None:
-            if kurse is not None and all(k.course_id != bekannt.kurs.course_id for k in kurse):
-                raise _Antwort(403, dict(_KEIN_ZUGANG))
+            self._kurs(actor, bekannt.kurs.course_id)
             self._flaeche_binden(bekannt)
             return norm, bekannt, None
+        kurse: tuple[Kurs, ...] = ()
+        ausfall: _Antwort | None = None
+        try:
+            kurse = self._kurse_von(actor)
+        except _Antwort as antwort:
+            if antwort.status != 503:
+                raise
+            ausfall = antwort  # erst Learning fragen: eine fremde Sitzung ist auch bei einem Ausfall 404
         try:
             turn = _turn(self._rufe(actor, "learning_task_next", "learning.task.next", session_id=norm))
         except LearningAbgelehnt:
             # Fremde oder unbekannte Sitzung: Learning prueft den Besitz, die Huelle sagt nur 404.
             raise _Antwort(404, {"meldung": UNBEKANNTER_KURS}) from None
         kurs_id = _uuid(str(turn.get("course_id")))
-        kurs = next((k for k in kurse or () if k.course_id == kurs_id), None)
+        kurs = next((k for k in kurse if k.course_id == kurs_id), None)
         if kurs is None:
             # Fremder Kurs; ohne Kursuebersicht ist eine ungemerkte Sitzung nicht pruefbar.
-            if kurse is None:
-                raise _Antwort(503, dict(_UEBERSICHT_WEG))
-            raise _Antwort(404, {"meldung": UNBEKANNTER_KURS})
+            raise ausfall or _Antwort(404, {"meldung": UNBEKANNTER_KURS})
         task = _task(turn)
         liste = turn.get("ablauf") == "liste"
         # Im Listenkurs kommt die Nummer nur aus der Liste (oeffnen, weiter, passt), nie aus `completed + 1`.
@@ -1534,18 +1528,14 @@ class Bruecke:
             raise _Antwort(503, {"meldung": GRUPPE_WEG}) from None
 
     def _mitglied_der_sitzung(self, actor: str, sitzung: _Sitzung) -> None:
-        """Sitzungsrouten einer Gruppensitzung: entfernt 403; ist LearnHouse weg, laeuft die eigene Sitzung weiter
-        (wie Solo bei `_kurse_der_sitzung`). Gehoert die Gruppe inzwischen zu einem anderen Kurs, ebenfalls 403."""
+        """Sitzungsrouten einer Gruppensitzung: Mitgliedschaft und Kursrecht, beide 60 s gepuffert. Kein Mitglied
+        mehr 403, ebenso wenn die Gruppe inzwischen zu einem anderen Kurs gehoert; Kurs entzogen 404, LearnHouse weg
+        503 (wie Solo)."""
         assert sitzung.gruppe is not None
-        try:
-            m = self._mitglied(actor, sitzung.gruppe)
-        except _Antwort as antwort:
-            if antwort.status != 503:
-                raise
-            log.warning("Gruppen-Mitgliedschaft weg, Gruppensitzung ohne Pruefung")
-            return
+        m = self._mitglied(actor, sitzung.gruppe)
         if m.course_id != sitzung.kurs.course_id:
             raise _Antwort(403, {"meldung": KEIN_MITGLIED})
+        self._gruppen_kurs(actor, m)
 
     def _platz(self, actor: str, gruppe_id: int) -> int:
         assert self._abgleich is not None
@@ -1555,27 +1545,24 @@ class Bruecke:
             raise _Antwort(503, {"meldung": GRUPPE_WEG}) from None
 
     def _gruppen_kurs(self, actor: str, m: Mitgliedschaft) -> Kurs:
-        """Kurs der Gruppe; der Titel aus dem Katalog der Person, sonst der Gruppenname."""
-        try:
-            kurse = self._katalog.kurse(actor)
-        except (KeinZugang, UebersichtWeg) as fehler:
-            log.warning("Kurstitel der Gruppe nicht lesbar: %s", _typ(fehler))
-            kurse = ()
-        titel = next((k.titel for k in kurse if k.course_id == m.course_id), m.gruppe_name)
-        return Kurs(course_id=m.course_id, titel=titel)
+        """Kurs der Gruppe aus der Kursliste der Person: die Mitgliedschaft allein reicht nicht (LearnHouse prueft
+        dort das Kursrecht nicht). Fehlt er 404, ist LearnHouse weg 503."""
+        return self._kurs(actor, m.course_id)
 
     def _gruppensitzung_wieder(
         self, actor: str, sid: str, course_id: str, gruppe_id: int,
     ) -> tuple[str, _Sitzung, dict[str, Any] | None]:
-        """Nach einem Neustart: Gruppensitzung aus `gruppen-gesetzt.json` wieder aufbauen (Mitgliedschaft, Platz,
-        Learning unter der Gruppen-Kennung). Ohne Abgleich oder bei einem anderen Kurs der Gruppe 404."""
+        """Nach einem Neustart: Gruppensitzung aus `gruppen-gesetzt.json` wieder aufbauen (Mitgliedschaft, Kursrecht,
+        Platz, Learning unter der Gruppen-Kennung). Ohne Abgleich, ohne Kursrecht oder bei einem anderen Kurs der
+        Gruppe 404."""
         if self._gruppen is None or self._abgleich is None:
             raise _Antwort(404, {"meldung": UNBEKANNTER_KURS})
         m = self._mitglied(actor, gruppe_id)
         if m.course_id != course_id:
             raise _Antwort(404, {"meldung": UNBEKANNTER_KURS})
+        kurs = self._gruppen_kurs(actor, m)
         platz = self._platz(actor, gruppe_id)
-        sitzung = _Sitzung(self._gruppen_kurs(actor, m), sid, actor, gruppe=gruppe_id, platz=platz)
+        sitzung = _Sitzung(kurs, sid, actor, gruppe=gruppe_id, platz=platz)
         try:
             turn = _turn(self._rufe(sitzung.lern_actor, "learning_task_next", "learning.task.next", session_id=sid))
         except LearningAbgelehnt:
@@ -1601,18 +1588,18 @@ class Bruecke:
         return await self._ausfuehren(lambda: self._gruppe_oeffnen(actor, int(roh)), ablauf=True)
 
     def _gruppe_oeffnen(self, actor: str, gruppe_id: int) -> dict[str, Any]:
-        """Gruppensitzung oeffnen: Mitgliedschaft, Platz, eigener Learning-Durchlauf, dann einmal die Mappe setzen
-        (Namensschild, alle Aufgaben, Schutzfelder) und zeigen. Antwort wie `kurse/oeffnen` plus `gruppe`.
+        """Gruppensitzung oeffnen: Mitgliedschaft, Kursrecht, Platz, eigener Learning-Durchlauf, dann einmal die
+        Mappe setzen (Namensschild, alle Aufgaben, Schutzfelder) und zeigen. Antwort wie `kurse/oeffnen` plus `gruppe`.
 
         Gesetzt gilt eine Mappe erst, wenn alles auf der Flaeche steht und der Dienst den Schutz angenommen hat.
         """
         m = self._mitglied(actor, gruppe_id)
+        kurs = self._gruppen_kurs(actor, m)  # vor dem Platz: ohne Kursrecht belegt niemand eine Mappe
         assert self._abgleich is not None
         platz = self._platz(actor, gruppe_id)
         flaeche_id, person = flaeche_der_gruppe(gruppe_id), person_kennung(actor)
         gruppe = {"flaeche": flaeche_id, "person": person, "name": m.anzeigename.strip() or TEILNEHMENDE_PERSON,
                   "gruppe_name": m.gruppe_name}
-        kurs = self._gruppen_kurs(actor, m)
         lern = gruppen_lern_kennung(actor, gruppe_id)
         ueberblick = self._rufe(lern, "learning_course_overview", "learning.course.overview", course_id=kurs.course_id,
                                 payload={"herkunft": HERKUNFT})

@@ -170,6 +170,45 @@ def test_mitglied_frisch_am_puffer_vorbei() -> None:
     assert gruppen.gemerkt(ACTOR_A, 7) is None
 
 
+def test_verwerfen_fragt_neu_und_behaelt_gemerkt() -> None:
+    lh, uhr = FakeLearnHouse(), Uhr()
+    for gid in (7, 8):
+        lh.eintragen(gid, ACTOR_A)
+    lh.eintragen(7, "lh-1-andere")
+    gruppen = _gruppen(lh, uhr)
+    alt = gruppen.mitglied(ACTOR_A, 7)
+    gruppen.mitglied(ACTOR_A, 8)
+    gruppen.mitglied("lh-1-andere", 7)
+    gruppen.verwerfen(ACTOR_A)
+    gruppen.mitglied("lh-1-andere", 7)
+    assert len(lh.anfragen) == 3  # der fremde Puffer bleibt
+    # LearnHouse weg: keine gueltige Mitgliedschaft mehr, die gemerkte (offene Flaeche) bleibt.
+    lh.fehler = httpx.ConnectError("x")
+    with pytest.raises(UebersichtWeg):
+        gruppen.mitglied(ACTOR_A, 7)
+    assert gruppen.gemerkt(ACTOR_A, 7) == alt
+    lh.fehler = None
+    lh.eintragen(7, ACTOR_A, gruppe_name="Dienstag")
+    assert gruppen.mitglied(ACTOR_A, 7).gruppe_name == "Dienstag"
+    gruppen.mitglied(ACTOR_A, 8)  # alle Gruppen dieser Person
+    assert len(lh.anfragen) == 6
+
+
+def test_verwerfen_waehrend_einer_laufenden_abfrage() -> None:
+    lh = FakeLearnHouse()
+    lh.eintragen(7, ACTOR_A)
+
+    def antwort(anfrage: httpx.Request) -> httpx.Response:
+        if not lh.anfragen:
+            gruppen.verwerfen(ACTOR_A)
+        return lh(anfrage)
+
+    gruppen = Gruppen(LH, SERVICE_KEY, http=httpx.Client(transport=httpx.MockTransport(antwort)), uhr=Uhr())
+    gruppen.mitglied(ACTOR_A, 7)
+    lh.eintragen(7, ACTOR_A, gruppe_name="Dienstag")
+    assert gruppen.mitglied(ACTOR_A, 7).gruppe_name == "Dienstag"
+
+
 def test_kein_mitglied_404() -> None:
     lh = FakeLearnHouse()
     with pytest.raises(KeinMitglied):

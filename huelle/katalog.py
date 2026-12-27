@@ -5,7 +5,8 @@ Die Inhaber-Kennung des Notwegs (Telegram-Zugang, `LEARNING_HUELLE_ACTOR`) bekom
 Kursliste der Umgebung (`LEARNING_HUELLE_KURSE`). Antwortet LearnHouse nicht brauchbar, bleibt fuer sie nur
 die Liste der Umgebung: der Notweg haengt nie an LearnHouse. Jede andere Kennung fragt LearnHouse ueber die Dienstroute
 `GET /api/v1/learning/personen/{actor_id}/kurse` (Dienstschluessel im Kopf), mit 60 s Puffer je Kennung:
-eine entfernte Person verliert den Zugang also spaetestens 60 s nach dem Entfernen. Ohne
+eine entfernte Person verliert den Zugang also spaetestens 60 s nach dem Entfernen. Wer gerade beigetreten ist,
+wartet nicht darauf: eine gueltige Uebergabe verwirft den Puffer dieser Kennung (`verwerfen`). Ohne
 `LEARNING_HUELLE_LEARNHOUSE_URL` gibt es nur den Notweg.
 
 Geloggt werden nur Typen und Statuscodes, nie Kennungen, Kurse, Adressen oder Schluessel.
@@ -54,6 +55,14 @@ class Katalog:
         self._uhr = uhr
         self._sperre = threading.Lock()
         self._puffer: dict[str, tuple[float, tuple[Kurs, ...]]] = {}
+        # Je Kennung gezaehlte `verwerfen`: eine Antwort auf eine Frage von davor kommt nicht mehr in den Puffer.
+        self._verworfen: dict[str, int] = {}
+
+    def verwerfen(self, actor_id: str) -> None:
+        """Den Puffer genau dieser Kennung verwerfen: die naechste Frage geht an LearnHouse."""
+        with self._sperre:
+            self._verworfen[actor_id] = self._verworfen.get(actor_id, 0) + 1
+            self._puffer.pop(actor_id, None)
 
     def kurse(self, actor_id: str) -> tuple[Kurs, ...]:
         if actor_id == self._e.actor_id:
@@ -79,12 +88,13 @@ class Katalog:
     def _gepuffert(self, actor_id: str) -> tuple[Kurs, ...]:
         jetzt = self._uhr()
         with self._sperre:
-            gepuffert = self._puffer.get(actor_id)
+            gepuffert, verworfen = self._puffer.get(actor_id), self._verworfen.get(actor_id)
         if gepuffert is not None and jetzt - gepuffert[0] < PUFFER_S:
             return gepuffert[1]
         kurse = self._abfragen(actor_id)
         with self._sperre:
-            self._puffer[actor_id] = (jetzt, kurse)
+            if verworfen == self._verworfen.get(actor_id):
+                self._puffer[actor_id] = (jetzt, kurse)
         return kurse
 
     def _abfragen(self, actor_id: str) -> tuple[Kurs, ...]:
