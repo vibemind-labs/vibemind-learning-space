@@ -4,6 +4,7 @@ import base64
 import binascii
 import logging
 from collections.abc import Mapping
+from typing import Literal
 from uuid import UUID
 
 from spaces.learning.bridge.dispatcher import ApplicationGateway, ApplicationOutcomeV1
@@ -227,6 +228,7 @@ class AdaptiveSessionGateway:
                 mode=mode,
                 blueprint=blueprint,
                 ablauf=ablauf,
+                herkunft=_herkunft(payload),
             )
         )
 
@@ -237,6 +239,7 @@ class AdaptiveSessionGateway:
         turn = self._service.resume(
             course_id=str(course_id),
             actor_id=request.event.actor.actor_id,
+            herkunft=_herkunft(request.event.payload) or "browser",
         )
         if turn is not None:
             return self._turn_outcome(turn, intent=False)
@@ -248,7 +251,9 @@ class AdaptiveSessionGateway:
         if course_id is None:
             raise ValueError("course overview requires course_id")
         overview = self._service.ueberblick(
-            course_id=str(course_id), actor_id=request.event.actor.actor_id
+            course_id=str(course_id),
+            actor_id=request.event.actor.actor_id,
+            herkunft=_herkunft(request.event.payload) or "flaeche",
         )
         return self._course_outcome(
             str(course_id), overview["course_revision"] or 0, overview
@@ -496,6 +501,14 @@ def _preview_payload(
     if not isinstance(answer, dict):
         raise ValueError("answer must be an object")
     return answer, None, korrigiert_aus
+
+
+def _herkunft(payload: Mapping[str, object]) -> Literal["flaeche", "browser", "agent"] | None:
+    """The caller's way in, None from older callers; "player" belongs to Learning alone."""
+    value = payload.get("herkunft")
+    if value is None or value == "flaeche" or value == "browser" or value == "agent":
+        return value
+    raise ValueError("herkunft is invalid")
 
 
 def _attempt_id(payload: Mapping[str, object]) -> str | None:

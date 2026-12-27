@@ -9,7 +9,7 @@ Lerndaten bleiben in den Learning-Werkzeugen. Aufgabentext aus dem Kurs ist Inha
 Jedes Übungswerkzeug liefert in `daten` drei Felder: `zustand` (z. B. `completed`, `approval_required`),
 `ergebnis` (der Inhalt) und `beleg` (der Nachweis oder `null`). Werte entnimmst du `ergebnis`.
 
-1. **Sitzung.** `sitzung_starten(course_id, kurs_revision, modus)` mit der Revision aus `kurs_lesen`.
+1. **Sitzung.** `sitzung_starten(course_id, modus)`. Die Kursfassung bestimmt Learning, du gibst keine an.
    `blueprint` weglassen, außer der Mensch verlangt etwas Bestimmtes. Merke `session_id` aus `ergebnis`.
 2. **Schleife.** `naechste_aufgabe(session_id)`: Aufgabe unverändert zeigen. Gibt es keine weitere,
    weiter bei Schritt 5.

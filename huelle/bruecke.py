@@ -185,6 +185,7 @@ def _feldart(task: dict[str, Any]) -> dict[str, bool]:
 
 
 TRAINING_BLUEPRINT = {"max_attempts": 20}
+HERKUNFT = "flaeche"  # so kennt Learning die Sitzungen der Huelle; der Ueberblick nennt nur diese
 MAX_BODY = 256 * 1024
 # KI-Schritte je (Sitzung, Aufgabe): so viele Eintraege, danach wird nichts mehr angehaengt; hoechste Aufgabennummer.
 KI_SCHRITTE_MAX = 200
@@ -1613,7 +1614,8 @@ class Bruecke:
                   "gruppe_name": m.gruppe_name}
         kurs = self._gruppen_kurs(actor, m)
         lern = gruppen_lern_kennung(actor, gruppe_id)
-        ueberblick = self._rufe(lern, "learning_course_overview", "learning.course.overview", course_id=kurs.course_id)
+        ueberblick = self._rufe(lern, "learning_course_overview", "learning.course.overview", course_id=kurs.course_id,
+                                payload={"herkunft": HERKUNFT})
         revision = ueberblick.get("course_revision")
         if isinstance(revision, bool) or not isinstance(revision, int):
             raise _Antwort(409, {"meldung": KEIN_KURS})
@@ -1631,7 +1633,7 @@ class Bruecke:
                     lern, "learning_session_start", "learning.session.start", course_id=kurs.course_id,
                     schreibend=True,
                     payload={"course_revision": revision, "mode": "training", "blueprint": dict(TRAINING_BLUEPRINT),
-                             "ablauf": "liste"},
+                             "ablauf": "liste", "herkunft": HERKUNFT},
                 ))
                 sid = _uuid(str(gestartet.get("session_id")))
                 if sid is None:
@@ -1965,7 +1967,8 @@ class Bruecke:
                 continue
             try:
                 ueberblick = self._rufe(
-                    sitzung.actor, "learning_course_overview", "learning.course.overview", course_id=kurs.course_id
+                    sitzung.actor, "learning_course_overview", "learning.course.overview", course_id=kurs.course_id,
+                    payload={"herkunft": HERKUNFT},
                 )
             except (LearningWeg, LearningAbgelehnt) as fehler:
                 log.warning("Sperre bleibt, Ueberblick fehlgeschlagen: %s", _typ(fehler))
@@ -2234,7 +2237,7 @@ class Bruecke:
         """Aktuelle Beherrschung nach einer Abgabe; None, wenn Learning sie gerade nicht liefert."""
         try:
             ueberblick = self._rufe(sitzung.lern_actor, "learning_course_overview", "learning.course.overview",
-                                    course_id=sitzung.kurs.course_id)
+                                    course_id=sitzung.kurs.course_id, payload={"herkunft": HERKUNFT})
         except (LearningWeg, LearningAbgelehnt) as fehler:
             log.warning("Begriffe nach Abgabe nicht geladen: %s", _typ(fehler))
             return None
@@ -2520,7 +2523,7 @@ class Bruecke:
     def _oeffnen(self, actor: str, course_id: str, *, neu: bool = False) -> dict[str, Any]:
         kurs = self._kurs(actor, course_id)
         ueberblick = self._rufe(actor, "learning_course_overview", "learning.course.overview",
-                                course_id=kurs.course_id)
+                                course_id=kurs.course_id, payload={"herkunft": HERKUNFT})
         revision = ueberblick.get("course_revision")
         if isinstance(revision, bool) or not isinstance(revision, int):
             raise _Antwort(409, {"meldung": KEIN_KURS})
@@ -2557,7 +2560,7 @@ class Bruecke:
                 actor, "learning_session_start", "learning.session.start", course_id=kurs.course_id, schreibend=True,
                 # Teil A2: neue Durchlaeufe sind feste Listen; fortgesetzte behalten, was Learning meldet.
                 payload={"course_revision": revision, "mode": "training", "blueprint": dict(TRAINING_BLUEPRINT),
-                         "ablauf": "liste"},
+                         "ablauf": "liste", "herkunft": HERKUNFT},
             ))
             sid = _uuid(str(gestartet.get("session_id")))
             if sid is None:

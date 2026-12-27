@@ -4,6 +4,7 @@ from pathlib import Path
 from uuid import uuid4
 
 import pytest
+from pydantic import ValidationError
 from sqlalchemy import create_engine, event
 from sqlalchemy.orm import sessionmaker
 
@@ -24,6 +25,7 @@ from spaces.learning.services.adaptive_engine.models import (
 from spaces.learning.services.adaptive_engine.session_service import (
     AdaptiveSessionService,
     SessionStartCommand,
+    herkunft_von,
 )
 from spaces.learning.services.db.models import Base
 
@@ -107,7 +109,13 @@ def _revision_nachlegen(factory, course_id: str, revision: int) -> dict[str, str
     return concepts
 
 
-def _start(service: AdaptiveSessionService, course_id: str, revision: int | None):
+def _start(
+    service: AdaptiveSessionService,
+    course_id: str,
+    revision: int | None,
+    herkunft: str | None = None,
+    ablauf: str = "anpassend",
+):
     return service.start(
         SessionStartCommand(
             course_id=course_id,
@@ -115,6 +123,8 @@ def _start(service: AdaptiveSessionService, course_id: str, revision: int | None
             actor_id=ACTOR,
             mode="training",
             blueprint={"max_attempts": 5},
+            ablauf=ablauf,
+            herkunft=herkunft,
         )
     )
 
@@ -223,7 +233,7 @@ def test_ueberblick_beherrschung_je_begriff(tmp_path: Path) -> None:
 def test_ueberblick_liefert_aktive_sitzung_der_person(tmp_path: Path) -> None:
     engine, factory, course_id, _ = _build(tmp_path)
     service = AdaptiveSessionService(factory)
-    started = _start(service, course_id, 2)
+    started = _start(service, course_id, 2, herkunft="flaeche")
     mine = service.ueberblick(course_id=course_id, actor_id=ACTOR)
     assert mine["session"]["session_id"] == started.session_id
     other = service.ueberblick(course_id=course_id, actor_id="lh-2-test")
@@ -298,7 +308,13 @@ def test_resume_und_ueberblick_tragen_keinen_ui_intent(tmp_path: Path) -> None:
     engine.dispose()
 
 
-def _start_mode(service: AdaptiveSessionService, course_id: str, revision: int, mode: str):
+def _start_mode(
+    service: AdaptiveSessionService,
+    course_id: str,
+    revision: int,
+    mode: str,
+    herkunft: str | None = None,
+):
     return service.start(
         SessionStartCommand(
             course_id=course_id,
@@ -306,6 +322,7 @@ def _start_mode(service: AdaptiveSessionService, course_id: str, revision: int, 
             actor_id=ACTOR,
             mode=mode,
             blueprint={"max_attempts": 5} if mode == "training" else {"item_count": 1},
+            herkunft=herkunft,
         )
     )
 
@@ -315,13 +332,14 @@ def test_resume_setzt_sitzung_einer_aelteren_revision_fort(tmp_path: Path) -> No
     engine, factory, course_id, _ = _build(tmp_path, revisionen=(1,))
     service = AdaptiveSessionService(factory)
     alt = _start(service, course_id, 1)
+    liste = _start(service, course_id, 1, herkunft="flaeche")
     _revision_nachlegen(factory, course_id, 2)
     _revision_nachlegen(factory, course_id, 3)
     resumed = service.resume(course_id=course_id, course_revision=2, actor_id=ACTOR)
     assert resumed is not None and resumed.session_id == alt.session_id
     overview = service.ueberblick(course_id=course_id, actor_id=ACTOR)
     assert overview["course_revision"] == 2
-    assert overview["session"]["session_id"] == alt.session_id
+    assert overview["session"]["session_id"] == liste.session_id
     outcome = AdaptiveSessionGateway(service).execute(_resume_request(course_id, 2))
     assert outcome.result["session"]["session_id"] == alt.session_id
     engine.dispose()
@@ -348,17 +366,84 @@ def test_resume_nimmt_neueste_aktive_uebung(tmp_path: Path) -> None:
     engine.dispose()
 
 
-def test_pruefung_wird_nie_fortgesetzt(tmp_path: Path) -> None:
+@pytest.mark.parametrize("herkunft", ["flaeche", "browser", "agent"])
+def test_pruefung_wird_nie_fortgesetzt(tmp_path: Path, herkunft: str) -> None:
     engine, factory, course_id, _ = _build(tmp_path)
     service = AdaptiveSessionService(factory)
-    _start_mode(service, course_id, 2, "exam")
-    assert service.resume(course_id=course_id, course_revision=2, actor_id=ACTOR) is None
-    assert service.ueberblick(course_id=course_id, actor_id=ACTOR)["session"] is None
+    wer = {"course_id": course_id, "actor_id": ACTOR, "herkunft": herkunft}
+    _start_mode(service, course_id, 2, "exam", herkunft)
+    assert service.resume(**wer) is None
+    assert service.ueberblick(**wer)["session"] is None
     # Eine Uebung daneben wird gefunden, auch wenn die Pruefung juenger ist.
-    uebung = _start(service, course_id, 2)
+    uebung = _start(service, course_id, 2, herkunft)
     _aelter_machen(factory, uebung.session_id)
-    _start_mode(service, course_id, 2, "exam")
-    resumed = service.resume(course_id=course_id, course_revision=2, actor_id=ACTOR)
+    _start_mode(service, course_id, 2, "exam", herkunft)
+    resumed = service.resume(**wer)
     assert resumed is not None and resumed.session_id == uebung.session_id
     assert resumed.mode == "training"
+    engine.dispose()
+
+
+# ---- Herkunft: jeder Weg setzt nur eigene Sitzungen fort -------------------------------
+
+
+def test_browser_und_flaeche_setzen_nur_eigene_fort(tmp_path: Path) -> None:
+    engine, factory, c, _ = _build(tmp_path)
+    service = AdaptiveSessionService(factory)
+    browser = _start(service, c, 2, "browser")
+    _aelter_machen(factory, browser.session_id)
+    flaeche = _start(service, c, 2, "flaeche", "liste")
+    fortgesetzt = service.resume(course_id=c, actor_id=ACTOR, herkunft="browser")
+    assert fortgesetzt.session_id == browser.session_id
+    ueberblick = service.ueberblick(course_id=c, actor_id=ACTOR)
+    assert ueberblick["session"]["session_id"] == flaeche.session_id
+    assert service.resume(course_id=c, actor_id=ACTOR, herkunft="agent") is None
+    agent = _start(service, c, 2, "agent")
+    fortgesetzt = service.resume(course_id=c, actor_id=ACTOR, herkunft="agent")
+    assert fortgesetzt.session_id == agent.session_id
+    engine.dispose()
+
+
+def test_leere_herkunft_wird_abgeleitet(tmp_path: Path) -> None:
+    engine, factory, c, _ = _build(tmp_path)
+    service = AdaptiveSessionService(factory)
+    liste = _start(service, c, 2, ablauf="liste")
+    anpassend = _start(service, c, 2)
+    with factory() as db, db.begin():
+        for sitzung in (liste, anpassend):
+            db.get(LearningSession, sitzung.session_id).herkunft = None
+    ueberblick = service.ueberblick(course_id=c, actor_id=ACTOR)
+    assert ueberblick["session"]["session_id"] == liste.session_id
+    assert service.resume(course_id=c, actor_id=ACTOR).session_id == anpassend.session_id
+    engine.dispose()
+
+
+@pytest.mark.parametrize(
+    ("herkunft", "ablauf", "blueprint", "erwartet"),
+    [
+        (None, "anpassend", {"source": "lernsequenz"}, "player"),
+        (None, "liste", {"source": "lernsequenz"}, "player"),
+        (None, "liste", {}, "flaeche"),
+        (None, "anpassend", {}, "browser"),
+        (None, "anpassend", None, "browser"),
+        ("agent", "liste", {}, "agent"),
+    ],
+)
+def test_herkunft_von(herkunft, ablauf, blueprint, erwartet) -> None:
+    row = LearningSession(herkunft=herkunft, ablauf=ablauf, blueprint=blueprint)
+    assert herkunft_von(row) == erwartet
+
+
+def test_start_nimmt_player_weder_als_herkunft_noch_als_merkmal(tmp_path: Path) -> None:
+    engine, factory, c, _ = _build(tmp_path)
+    service = AdaptiveSessionService(factory)
+    with pytest.raises(ValidationError):
+        _start(service, c, 2, "player")
+    turn = service.start(
+        SessionStartCommand(
+            course_id=c, actor_id=ACTOR, mode="training", blueprint={"source": "lernsequenz"}
+        )
+    )
+    with factory() as db:
+        assert db.get(LearningSession, turn.session_id).herkunft == "browser"
     engine.dispose()

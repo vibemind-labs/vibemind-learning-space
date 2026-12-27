@@ -240,6 +240,10 @@ def test_every_tool_tells_the_model_what_it_does_and_its_formats() -> None:
         assert tool.description and len(tool.description.strip()) >= 30, name
     modus = tools["sitzung_starten"].inputSchema["properties"]["modus"]
     assert modus.get("enum") == ["training", "exam"]
+    # The model may leave the course revision out; calls that still name it stay valid.
+    start = tools["sitzung_starten"].inputSchema
+    assert set(start["required"]) == {"course_id", "modus"}
+    assert "kurs_revision" in start["properties"] and "ignored" in tools["sitzung_starten"].description
 
 
 def test_answer_tool_explains_the_choice_format() -> None:

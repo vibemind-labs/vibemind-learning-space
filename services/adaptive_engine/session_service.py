@@ -4,7 +4,7 @@ import hashlib
 import json
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, Callable, Literal, Protocol
+from typing import TYPE_CHECKING, Callable, Literal, Protocol, cast
 from uuid import UUID, uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -80,6 +80,20 @@ _SOLVED_SCORE = 0.9
 _TESTS_DECKEL = RICHTIG_AB_RUBRIK - 0.01
 
 
+# The way a session was started from; every way resumes only its own sessions.
+Herkunft = Literal["flaeche", "browser", "player", "agent"]
+_PLAYER_MERKMAL = "lernsequenz"  # blueprint["source"] of the sequence player's sessions
+
+
+def herkunft_von(row: LearningSession) -> Herkunft:
+    """The way this session belongs to; an empty column is derived like the backfill of 0023."""
+    if row.herkunft is not None:
+        return cast(Herkunft, row.herkunft)
+    if isinstance(row.blueprint, dict) and row.blueprint.get("source") == _PLAYER_MERKMAL:
+        return "player"
+    return "flaeche" if row.ablauf == "liste" else "browser"
+
+
 class SessionRubricBoundary(Protocol):
     def evaluate(
         self, request: RubricEvaluationRequest, *, bild_png: bytes | None = None
@@ -104,6 +118,8 @@ class SessionStartCommand(_Command):
     mode: Literal["training", "exam"]
     blueprint: dict[str, object]
     ablauf: Literal["anpassend", "liste"] = "anpassend"
+    # Missing (older callers): derived from `ablauf`. "player" is set by Learning alone.
+    herkunft: Literal["flaeche", "browser", "agent"] | None = None
 
     @field_validator("course_id")
     @classmethod
@@ -434,10 +450,12 @@ class AdaptiveSessionService:
                 revision=1,
                 blueprint=blueprint,
                 ablauf=command.ablauf,
+                herkunft=command.herkunft,
                 created_at=now,
                 updated_at=now,
                 completed_at=None,
             )
+            row.herkunft = herkunft_von(row)
             db.add(row)
             db.flush()
             if command.ablauf == "liste":
@@ -448,17 +466,23 @@ class AdaptiveSessionService:
         return self._with_readback(turn)
 
     def resume(
-        self, *, course_id: str, course_revision: int | None = None, actor_id: str
+        self,
+        *,
+        course_id: str,
+        actor_id: str,
+        herkunft: Herkunft = "browser",
+        course_revision: int | None = None,
     ) -> SessionTurn | None:
-        """The newest active TRAINING session of the person in this course, of any revision.
+        """The person's newest active TRAINING session of this way in the course, of any revision.
 
         A new course revision must not orphan a running practice session, and exam sessions are
-        never resumed. `course_revision` is still accepted (callers send it) but does not filter.
+        never resumed. Sessions of another way stay with that way. `course_revision` is still
+        accepted (callers send it) but does not filter.
         """
         del course_revision
         course_id = str(UUID(course_id))
         with self._session_factory() as db:
-            row = db.scalar(
+            rows = db.scalars(
                 select(LearningSession)
                 .where(
                     LearningSession.course_id == course_id,
@@ -467,8 +491,8 @@ class AdaptiveSessionService:
                     LearningSession.state == "active",
                 )
                 .order_by(LearningSession.created_at.desc(), LearningSession.id.desc())
-                .limit(1)
-            )
+            ).all()
+            row = next((r for r in rows if herkunft_von(r) == herkunft), None)
             return self._with_readback(self._turn(db, row)) if row is not None else None
 
     def neueste_revision(self, course_id: str) -> int | None:
@@ -609,8 +633,10 @@ class AdaptiveSessionService:
             assert isinstance(liste, list)
             return revision, tuple(self._public_task(by_id[item_id], course_id) for item_id in liste)
 
-    def ueberblick(self, *, course_id: str, actor_id: str) -> dict[str, object]:
-        """Begriffe mit Beherrschung der Person und die aktive Sitzung."""
+    def ueberblick(
+        self, *, course_id: str, actor_id: str, herkunft: Herkunft = "flaeche"
+    ) -> dict[str, object]:
+        """Begriffe mit Beherrschung der Person und die aktive Sitzung dieser Herkunft."""
         course_id = str(UUID(course_id))
         with self._session_factory() as db:
             revision = self._neueste_revision(db, course_id)
@@ -657,9 +683,7 @@ class AdaptiveSessionService:
                 ),
                 key=lambda entry: (str(entry["titel"]), str(entry["concept_key"])),
             )
-        turn = self.resume(
-            course_id=course_id, course_revision=revision, actor_id=actor_id
-        )
+        turn = self.resume(course_id=course_id, actor_id=actor_id, herkunft=herkunft)
         return {
             "course_id": course_id,
             "course_revision": revision,
@@ -1246,7 +1270,7 @@ class AdaptiveSessionService:
         """A choice answered in the sequence player counts for the learner's mastery.
 
         The checkpoint comes from the same factory activity as the practice item; the
-        engine scores it itself (deterministic) inside one "lernsequenz" session per
+        engine scores it itself (deterministic) inside one "player" session per
         learner and course revision. None when the course has no such approved choice item.
         """
         if not selected or len(selected) > 12:
@@ -1276,12 +1300,12 @@ class AdaptiveSessionService:
                 .order_by(LearningSession.created_at.desc())
                 .with_for_update()
             ).all()
-            row = next((r for r in row if (r.blueprint or {}).get("source") == "lernsequenz"), None)
+            row = next((r for r in row if herkunft_von(r) == "player"), None)
             if row is None:
                 row = LearningSession(
                     id=str(uuid4()), course_id=item.course_id, course_revision=item.course_revision,
                     actor_id=actor_id, mode="training", state="active", revision=1,
-                    blueprint={"source": "lernsequenz", "max_attempts": 10_000},
+                    blueprint={"source": _PLAYER_MERKMAL, "max_attempts": 10_000}, herkunft="player",
                     created_at=now, updated_at=now,
                 )
                 db.add(row)

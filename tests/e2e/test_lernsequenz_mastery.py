@@ -57,10 +57,27 @@ def test_right_and_wrong_answers_update_mastery_in_one_session(tmp_path: Path) -
     with factory() as db:
         sessions = db.scalars(select(LearningSession)).all()
         assert len(sessions) == 1 and sessions[0].blueprint["source"] == "lernsequenz"
+        assert sessions[0].herkunft == "player"
         assert sorted(a.ordinal for a in db.scalars(select(LearningAttempt))) == [1, 2]
         assert db.scalar(select(func.count()).select_from(MasteryEvidence)) == 2
         assert db.scalar(select(ConceptMastery.actor_id)) == "learning-claw"
     assert service.record_sequence_answer(actor_id="learning-claw", course_id=course, activity_id="nope", selected=["y"]) is None
+    engine.dispose()
+
+
+def test_player_findet_seine_sitzung_auch_ohne_herkunft(tmp_path: Path) -> None:
+    engine, factory, course = _store(tmp_path)
+    service = AdaptiveSessionService(factory)
+    antwort = {"actor_id": "learning-claw", "course_id": course, "activity_id": "a1", "selected": ["y"]}
+    service.record_sequence_answer(**antwort)
+    with factory() as db, db.begin():
+        db.scalars(select(LearningSession)).one().herkunft = None
+
+    service.record_sequence_answer(**antwort)
+
+    with factory() as db:
+        sitzung = db.scalars(select(LearningSession)).one()
+        assert [a.session_id for a in db.scalars(select(LearningAttempt))] == [sitzung.id] * 2
     engine.dispose()
 
 

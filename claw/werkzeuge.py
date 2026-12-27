@@ -608,16 +608,18 @@ def _mcp(
 
 def sitzung_starten(
     course_id: str,
-    kurs_revision: int,
     modus: Literal["training", "exam"],
     blueprint: dict[str, Any] | None = None,
+    kurs_revision: int | None = None,
 ) -> dict[str, Any]:
     """Start a practice session for a published course. `modus` is "training" (feedback and
     hints; `blueprint` may set {"max_attempts": 1-500} and "item_types", e.g. ["penecho_canvas"]
     for drawing tasks only) or "exam" (no hints; `blueprint` must
-    be {"item_count": 1-200}, optionally "item_types"). `kurs_revision` is the current revision
-    from `kurs_lesen`. Returns the session with its `session_id` and `revision`.
+    be {"item_count": 1-200}, optionally "item_types"). `kurs_revision` is ignored, leave it out:
+    Learning always takes the newest approved tasks. Returns the session with its `session_id`
+    and `revision`.
     """
+    del kurs_revision  # older callers still send it
     return _mcp(
         "learning.session.start",
         "learning_session_start",
@@ -625,9 +627,9 @@ def sitzung_starten(
         windowed=True,
         course_id=course_id,
         payload={
-            "course_revision": kurs_revision,
             "mode": modus,
             "blueprint": dict(blueprint) if blueprint is not None else dict(_DEFAULT_BLUEPRINT),
+            "herkunft": "agent",
         },
     )
 

@@ -74,7 +74,7 @@ def fake_mcp(monkeypatch: pytest.MonkeyPatch) -> Iterator[FakeMcp]:
 
 
 CALLS = [
-    (lambda: werkzeuge.sitzung_starten(COURSE, 2, "training"), "learning_session_start"),
+    (lambda: werkzeuge.sitzung_starten(COURSE, "training"), "learning_session_start"),
     (lambda: werkzeuge.naechste_aufgabe(SESSION), "learning_task_next"),
     (lambda: werkzeuge.antwort_geben(SESSION, 1, {"choice_id": "a"}), "learning_task_answer"),
     (lambda: werkzeuge.hinweis(SESSION, TASK), "learning_hint_request"),
@@ -117,20 +117,26 @@ def test_revision_conflicts_become_reload_hint(fake_mcp: FakeMcp, code: str) -> 
 
 
 def test_envelope_shape_and_actor(fake_mcp: FakeMcp) -> None:
-    werkzeuge.sitzung_starten(COURSE, 2, "exam")
+    werkzeuge.sitzung_starten(COURSE, "exam")
     e = fake_mcp.last_event
     assert e["event_type"] == "learning.session.start"
     assert e["actor"] == {"actor_id": "learning-claw", "actor_type": "local_user"}
     assert e["course_id"] == COURSE
-    assert e["payload"]["course_revision"] == 2 and e["payload"]["mode"] == "exam"
-    assert e["payload"]["blueprint"] == {"max_attempts": 3}
+    assert e["payload"] == {"mode": "exam", "blueprint": {"max_attempts": 3}, "herkunft": "agent"}
     assert UUID(e["invocation_id"]) and UUID(e["correlation_id"])
 
 
+def test_old_calls_with_a_course_revision_stay_valid(fake_mcp: FakeMcp) -> None:
+    out = werkzeuge.sitzung_starten(course_id=COURSE, kurs_revision=2, modus="training")
+    e = fake_mcp.last_event
+    assert out["ok"] is True
+    assert e["payload"]["mode"] == "training" and e["payload"]["herkunft"] == "agent"
+
+
 def test_write_events_carry_idempotency_keys(fake_mcp: FakeMcp) -> None:
-    werkzeuge.sitzung_starten(COURSE, 2, "training")
+    werkzeuge.sitzung_starten(COURSE, "training")
     first = fake_mcp.last_event["idempotency_key"]
-    werkzeuge.sitzung_starten(COURSE, 2, "training")
+    werkzeuge.sitzung_starten(COURSE, "training")
     assert first and fake_mcp.last_event["idempotency_key"] == first
     werkzeuge.antwort_geben(SESSION, 4, {"choice_id": "a"})
     e = fake_mcp.last_event
@@ -235,13 +241,13 @@ def test_sitzung_starten_window_reuses_then_renews_the_key(
 ) -> None:
     clock = _Clock()
     monkeypatch.setattr(werkzeuge, "_fenster", werkzeuge.Idempotenzfenster(clock=clock))
-    werkzeuge.sitzung_starten(COURSE, 2, "training")
+    werkzeuge.sitzung_starten(COURSE, "training")
     first = fake_mcp.last_event["idempotency_key"]
     clock.now += 599
-    werkzeuge.sitzung_starten(COURSE, 2, "training")
+    werkzeuge.sitzung_starten(COURSE, "training")
     assert fake_mcp.last_event["idempotency_key"] == first
     clock.now += 2
-    werkzeuge.sitzung_starten(COURSE, 2, "training")
+    werkzeuge.sitzung_starten(COURSE, "training")
     second = fake_mcp.last_event["idempotency_key"]
     assert second != first and second.startswith("claw-")
 

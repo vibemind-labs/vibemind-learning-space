@@ -6,7 +6,7 @@ from pathlib import Path
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import create_engine, event
+from sqlalchemy import create_engine, event, select
 from sqlalchemy.orm import sessionmaker
 
 from spaces.learning.bridge.dispatcher import InMemoryReceiptStore, LearningDispatcher
@@ -17,6 +17,7 @@ from spaces.learning.services.adaptive_engine.models import (
     AdaptiveConcept,
     AdaptiveItem,
     ItemConcept,
+    LearningSession,
 )
 from spaces.learning.services.adaptive_engine.session_service import AdaptiveSessionService
 from spaces.learning.services.db.models import Base
@@ -250,6 +251,82 @@ def test_start_und_resume_ignorieren_die_fassung(
         fortgesetzt["result"]["session"]["session_id"]
         == gestartet["result"]["session"]["session_id"]
     )
+    engine.dispose()
+
+
+def _herkunft_store(tmp_path: Path):
+    engine, factory, course_id = _store(tmp_path)
+    dispatcher = LearningDispatcher(
+        gateways=build_session_gateways(AdaptiveSessionService(factory)),
+        receipts=InMemoryReceiptStore(),
+    )
+
+    def starten(**payload: object) -> dict:
+        return _call(
+            dispatcher,
+            LearningToolName.SESSION_START.value,
+            _event(
+                "learning.session.start",
+                course_id=course_id,
+                idempotency_key=f"start-{uuid4()}",
+                payload={"mode": "training", "blueprint": {"max_attempts": 2}, **payload},
+            ),
+        )
+
+    def lesen(tool: LearningToolName, event_type: str, **payload: object) -> dict:
+        return _call(
+            dispatcher, tool.value, _event(event_type, course_id=course_id, payload=payload)
+        )
+
+    return engine, factory, starten, lesen
+
+
+@pytest.mark.parametrize("wert", ["player", "fremd", 7, ["browser"]])
+def test_unerlaubte_herkunft_abgelehnt(tmp_path: Path, wert: object) -> None:
+    engine, factory, starten, lesen = _herkunft_store(tmp_path)
+    for antwort in (
+        starten(herkunft=wert),
+        lesen(LearningToolName.SESSION_RESUME, "learning.session.resume", herkunft=wert),
+        lesen(LearningToolName.COURSE_OVERVIEW, "learning.course.overview", herkunft=wert),
+    ):
+        assert antwort["state"] == "rejected"
+        assert antwort["error"]["code"] == "invalid_session_request"
+    with factory() as db:
+        assert db.scalars(select(LearningSession)).all() == []
+    engine.dispose()
+
+
+def test_alter_aufrufer_ohne_herkunft(tmp_path: Path) -> None:
+    engine, factory, starten, lesen = _herkunft_store(tmp_path)
+    liste = starten(ablauf="liste")["result"]["session"]["session_id"]
+    anpassend = starten()["result"]["session"]["session_id"]
+
+    def _herkunft(session_id: str) -> str | None:
+        with factory() as db:
+            return db.get(LearningSession, session_id).herkunft
+
+    assert _herkunft(liste) == "flaeche" and _herkunft(anpassend) == "browser"
+    fortgesetzt = lesen(LearningToolName.SESSION_RESUME, "learning.session.resume")
+    assert fortgesetzt["result"]["session"]["session_id"] == anpassend
+    ueberblick = lesen(LearningToolName.COURSE_OVERVIEW, "learning.course.overview")
+    assert ueberblick["result"]["session"]["session_id"] == liste
+    engine.dispose()
+
+
+def test_mitgeschickte_herkunft_gilt_fuer_start_resume_und_ueberblick(tmp_path: Path) -> None:
+    engine, factory, starten, lesen = _herkunft_store(tmp_path)
+    agent = starten(herkunft="agent")["result"]["session"]["session_id"]
+    starten()
+    with factory() as db:
+        assert db.get(LearningSession, agent).herkunft == "agent"
+    fortgesetzt = lesen(
+        LearningToolName.SESSION_RESUME, "learning.session.resume", herkunft="agent"
+    )
+    assert fortgesetzt["result"]["session"]["session_id"] == agent
+    ueberblick = lesen(
+        LearningToolName.COURSE_OVERVIEW, "learning.course.overview", herkunft="agent"
+    )
+    assert ueberblick["result"]["session"]["session_id"] == agent
     engine.dispose()
 
 

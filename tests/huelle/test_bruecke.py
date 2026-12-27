@@ -346,7 +346,8 @@ def test_oeffnen_startet_ohne_sitzung() -> None:
     assert start["course_id"] == KURS and start["schreibend"] is True
     # Teil A2: neue Durchlaeufe sind feste Listen; wie sie laufen, sagt danach der Turn (`ablauf`).
     assert start["payload"] == {"course_revision": 3, "mode": "training", "blueprint": {"max_attempts": 20},
-                                "ablauf": "liste"}
+                                "ablauf": "liste", "herkunft": "flaeche"}
+    assert lern.aufrufe[0][1]["payload"] == {"herkunft": "flaeche"}
 
 
 def test_oeffnen_ohne_revision_409_kein_kurs() -> None:
@@ -461,6 +462,7 @@ def test_antwort_gibt_frei_und_setzt_rueckmeldung() -> None:
     assert sperre.gesperrt() is False
     tool, kw = [a for a in lern.aufrufe if a[0] == "learning_task_answer"][-1]
     assert lern.aufrufe[-1][0] == "learning_course_overview"  # Begriffe nach der Abgabe
+    assert lern.aufrufe[-1][1]["payload"] == {"herkunft": "flaeche"}
     assert kw["expected_revision"] == 1 and kw["payload"] == {"answer": {"choice_id": "a"}} and kw["schreibend"]
     karte = [a for a in penecho.aufrufe if a[0] == "rueckmeldung_setzen"]
     assert len(karte) == 1
@@ -989,8 +991,9 @@ def test_neustart_unbekannter_kurs_mit_offener_aufgabe_sperrt() -> None:
     sperre.frei()
     assert client.post(f"/lernen/api/kurse/{KURS_B}/oeffnen").status_code == 200
     assert sperre.gesperrt() is True
-    ueberblicke = [kw["course_id"] for t, kw in lern.aufrufe if t == "learning_course_overview"]
-    assert ueberblicke == [KURS_B, KURS]
+    ueberblicke = [kw for t, kw in lern.aufrufe if t == "learning_course_overview"]
+    assert [kw["course_id"] for kw in ueberblicke] == [KURS_B, KURS]
+    assert all(kw["payload"] == {"herkunft": "flaeche"} for kw in ueberblicke)
 
 
 def test_uebung_in_a_haelt_die_sperre_nicht_zu() -> None:
@@ -4037,6 +4040,8 @@ def test_gruppe_oeffnen_setzt_schild_aufgaben_schutz() -> None:
         # Eigener Learning-Durchlauf unter der Gruppen-Kennung, als feste Liste.
         (start,) = _aufrufe(laeufe.lern, "learning_session_start")
         assert start["course_id"] == KURS_P and start["payload"]["ablauf"] == "liste"
+        assert start["payload"]["herkunft"] == "flaeche"
+        assert [kw["payload"] for kw in _aufrufe(laeufe.lern, "learning_course_overview")] == [{"herkunft": "flaeche"}]
         assert set(laeufe.lern.akteure) == {gruppen_lern_kennung(PA, GID)}
         # Mappe auf Platz 1: Schild im Kopf, erster Bereich bei Ursprung + (0, 150). Neue Gruppe: neues Raster
         # (eine Teilspalte, 100 Luft je Richtung, also Platzbreite 2200).
