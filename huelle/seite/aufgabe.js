@@ -746,16 +746,37 @@ export function laufText(daten) {
 }
 // Kursende: „2 von 4 Aufgaben richtig, 1 teilweise.“ aus der Zusammenfassung der Sitzung. Das Urteil je Aufgabe
 // kommt von Learning (`state`); fehlt es (ältere Fassung), gelten die früheren Grenzen. Ohne Ergebnisse null.
-export function kursErgebnis(summary) {
+// Mit `anderswo` erledigten Aufgaben derselbe Satzbau wie zusammenfassung.stand_satz: „1 von 2 Aufgaben bearbeitet,
+// 1 davon richtig, 1 anderswo erledigt.“
+export function kursErgebnis(summary, anderswo = 0) {
   const ergebnisse = Array.isArray(summary?.results) ? summary.results : [];
-  if (ergebnisse.length === 0) return null;
+  if (ergebnisse.length === 0) return anderswo > 0 ? "Alle Aufgaben sind anderswo erledigt." : null;
   const urteil = (e) => (["correct", "partial", "incorrect"].includes(e?.state)
     ? e.state
     : e?.score >= 0.999 ? "correct" : e?.score >= 0.65 ? "partial" : "incorrect");
   const richtig = ergebnisse.filter((e) => urteil(e) === "correct").length;
   const teilweise = ergebnisse.filter((e) => urteil(e) === "partial").length;
+  const zusatz = teilweise ? `, ${teilweise} teilweise` : "";
+  if (anderswo > 0) {
+    return `${ergebnisse.length} von ${ergebnisse.length + anderswo} Aufgaben bearbeitet, ${richtig} davon richtig${zusatz}, ${anderswo} anderswo erledigt.`;
+  }
   const wort = ergebnisse.length === 1 ? "Aufgabe" : "Aufgaben";
-  return `${richtig} von ${ergebnisse.length} ${wort} richtig${teilweise ? `, ${teilweise} teilweise` : ""}.`;
+  return `${richtig} von ${ergebnisse.length} ${wort} richtig${zusatz}.`;
+}
+
+/** Zahl der anderswo erledigten Aufgaben am Ende eines Listenkurses: Learning zählt sie als Fortschritt, nennt sie aber nicht in den Ergebnissen. */
+export function anderswoErledigte(turn) {
+  if (turn?.ablauf !== "liste" || !Array.isArray(turn.summary?.results)) return 0;
+  const zahl = turn.progress?.completed - turn.summary.results.length;
+  return Number.isInteger(zahl) && zahl > 0 ? zahl : 0;
+}
+
+/** Satz der Endansicht unter der Zahl. */
+export function endeSatz(anderswo) {
+  const satz = anderswo > 0
+    ? "Alle Aufgaben dieses Durchlaufs sind bearbeitet oder anderswo erledigt."
+    : "Sie haben alle Aufgaben dieses Durchlaufs bearbeitet.";
+  return `${satz} Ihre Begriffe sehen Sie unten.`;
 }
 
 // Programmieraufgabe aus der Werkstatt: ihre Sprache (dann ist die Sprachwahl fest, denn die Tests laufen in

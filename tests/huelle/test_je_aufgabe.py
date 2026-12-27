@@ -1223,6 +1223,87 @@ def test_kurs_abgeben_wenn_alles_andere_anderswo_erledigt_ist(tmp_path: Path) ->
             bruecke.beenden()
 
 
+def test_kursrueckmeldung_der_ki_ohne_anderswo_erledigte(tmp_path: Path) -> None:
+    ll = _neu_lern(2)
+    _anderswo(ll, 2)
+    _ergebnisse_nur(ll, 1)
+    bewerter = KursBewerter(KI_ANTWORT)
+    client, penecho = _kurs_oeffnen(ll, tmp_path, bewerter)
+    try:
+        _abgeben_passt(client, 1)
+        _bis(lambda: _kurs_ruhig(client.app), 2)
+        (daten,) = bewerter.daten
+        assert [a["nummer"] for a in daten["aufgaben"]] == [1]
+        assert "**Stärken:** Sie rechnen sicher." in _berichtstexte(penecho)[-1]
+    finally:
+        client.app.beenden()
+
+
+def test_alles_anderswo_erledigt_fragt_die_ki_nicht(tmp_path: Path) -> None:
+    ll = _neu_lern(2)
+    _ergebnisse_nur(ll)
+    bewerter = KursBewerter(KI_ANTWORT)
+    client, penecho = _kurs_oeffnen(ll, tmp_path, bewerter)
+    try:
+        _anderswo(ll, 1, 2)
+        for _ in range(2):  # das zweite „weiter“ holt nur noch das Kurs-Canvas nach vorn
+            r = client.post(f"/lernen/api/sitzungen/{SID}/weiter", headers={KOPF: KA})
+            assert r.status_code == 200 and r.json()["turn"]["state"] == "completed" and r.json()["flaeche"] is True
+            _bis(lambda: _kurs_ruhig(client.app), 2)
+        assert bewerter.daten == [] and not (tmp_path / "kursrueckmeldungen.json").exists()
+        (karte,) = _berichtstexte(penecho)
+        assert "Alle Aufgaben sind anderswo erledigt." in karte and FOLGT not in karte
+    finally:
+        client.app.beenden()
+
+
+@pytest.mark.parametrize("code", ["session_state_conflict", "session_revision_conflict", "canvas_revision_conflict"])
+def test_kurs_abgeben_ueberspringt_abgelehnte_vorbewertung(tmp_path: Path, code: str) -> None:
+    # Aufgabe 1 wird zwischen dem Lesen der Liste und ihrer Vorbewertung anderswo geloest: der Lauf geht weiter.
+    ll = _neu_lern(2)
+    _ergebnisse_nur(ll, 2)
+    client, penecho = _kurs_oeffnen(ll, tmp_path)
+    bruecke = client.app
+    echt = ll.lern.antworten["learning_task_preview"]
+
+    def vorbewerten(kw: dict[str, Any]) -> dict[str, Any]:
+        if ll._nummer(kw) == 1:
+            _anderswo(ll, 1)
+            raise LearningAbgelehnt("adaptive task was already done in another session", code)
+        return echt(kw)
+
+    ll.lern.antworten["learning_task_preview"] = vorbewerten
+    with client:
+        try:
+            _zeigen(client, 2)
+            assert _kurs_abgeben(client).status_code == 202
+            assert _kursabgabe_vorbei(client) == {"zustand": "fertig", "aktuell": 2, "gesamt": 2, "meldung": None}
+            assert [p["attempt_id"] for p in _buchungen(ll, "learning_task_confirm")] == [_aid(ll, 2)]
+            assert _buchungen(ll, "learning_task_answer") == [] and len(_berichtstexte(penecho)) == 1
+        finally:
+            bruecke.beenden()
+
+
+@pytest.mark.parametrize("code", ["session_state_conflict", "invalid_session_request"])
+def test_kurs_abgeben_nie_fertig_mit_offener_aufgabe(tmp_path: Path, code: str) -> None:
+    # Lehnt Learning ab, obwohl die Aufgabe offen bleibt, endet der Lauf mit einer Meldung, nie mit „fertig“.
+    ll = _neu_lern(2)
+    ll.fehler[1] = LearningAbgelehnt("abgelehnt", code)
+    client, penecho = _kurs_oeffnen(ll, tmp_path)
+    bruecke = client.app
+    with client:
+        try:
+            _zeigen(client, 2)
+            assert _kurs_abgeben(client).status_code == 202
+            stand = _kursabgabe_vorbei(client)
+            assert stand["zustand"] == "fehler" and stand["meldung"]
+            weiter = code == "session_state_conflict"  # jeder andere Code beendet den Lauf sofort
+            assert [p["attempt_id"] for p in _buchungen(ll, "learning_task_confirm")] == ([_aid(ll, 2)] if weiter else [])
+            assert _berichtstexte(penecho) == []
+        finally:
+            bruecke.beenden()
+
+
 class HalteAufnahme(JePenEcho):
     """Haelt jede Aufnahme an, bis `frei` gesetzt ist (wie eine belegte Flaeche, nur ohne Fehler)."""
 

@@ -55,13 +55,19 @@ def _kurz(text: object, grenze: int) -> str:
     return t if laenge(t) <= grenze else _abschneiden(t, grenze - 1).rstrip() + "…"
 
 
+def eigene_aufgaben(zeilen: Sequence[AufgabeZeile]) -> list[AufgabeZeile]:
+    """Ohne die anderswo erledigten: zu ihnen gibt es hier weder Antwort noch Rueckmeldung."""
+    return [z for z in zeilen if status_von(z) != "anderswo"]
+
+
 def rueckmeldungsdaten(kurs: str, zeilen: Sequence[AufgabeZeile], begriffe: Sequence[Mapping[str, Any]]
                        ) -> dict[str, Any]:
     """Eingabe des Endpunkts `kursrueckmeldung`: `{kurs, aufgaben: [{nummer, titel, ergebnis, rueckmeldung,
     ki_schritte}], begriffe: [{name, stand}]}`, jede Liste und jeder Text auf die Grenzen des Schemas gekuerzt.
 
-    `begriffe`: je Begriff `name` und `stand` (Strings); anderes faellt weg. Ohne Aufgaben ist `aufgaben` leer
-    (der Endpunkt verlangt mindestens eine; der Aufrufer fragt dann nicht).
+    `begriffe`: je Begriff `name` und `stand` (Strings); anderes faellt weg. Anderswo erledigte Aufgaben fehlen
+    (`eigene_aufgaben`). Ohne eigene Aufgaben ist `aufgaben` leer (der Endpunkt verlangt mindestens eine; der
+    Aufrufer fragt dann nicht).
     """
     aufgaben = [{
         "nummer": int(z.nummer),
@@ -70,7 +76,8 @@ def rueckmeldungsdaten(kurs: str, zeilen: Sequence[AufgabeZeile], begriffe: Sequ
         "rueckmeldung": _kurz(z.kernaussage, RUECKMELDUNG_ZEICHEN),
         "ki_schritte": [_kurz(KI_AKTIONEN.get(a, KI_AKTIONEN["frei"]), SCHRITT_ZEICHEN)
                         for a in z.ki_schritte[:SCHRITTE_HOECHSTENS]],
-    } for z in zeilen if isinstance(z.nummer, int) and not isinstance(z.nummer, bool) and z.nummer >= 1]
+    } for z in eigene_aufgaben(zeilen)
+        if isinstance(z.nummer, int) and not isinstance(z.nummer, bool) and z.nummer >= 1]
     liste = [{"name": _kurz(b["name"], NAME_ZEICHEN), "stand": _kurz(b["stand"], STAND_ZEICHEN)}
              for b in begriffe
              if isinstance(b, Mapping) and isinstance(b.get("name"), str) and isinstance(b.get("stand"), str)]
@@ -92,7 +99,7 @@ def aus_antwort(wert: Mapping[str, Any] | None) -> Kursrueckmeldung | None:
 def aus_zahlen(zeilen: Sequence[AufgabeZeile]) -> Kursrueckmeldung:
     """Rueckfall ohne Flaechen-KI: richtig gezaehlt, die uebrigen Aufgaben als offen genannt. Anderswo erledigte
     Aufgaben zaehlen nicht mit: hier sind sie weder richtig noch offen."""
-    eigene = [z for z in zeilen if status_von(z) != "anderswo"]
+    eigene = eigene_aufgaben(zeilen)
     offen = [z.nummer for z in eigene if not z.richtig]
     richtig = len(eigene) - len(offen)
     return Kursrueckmeldung(

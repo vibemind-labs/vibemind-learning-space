@@ -61,6 +61,13 @@ test("mussAbfragen nur, solange eine Aufgabe bewertet wird", () => {
   assert.equal(mussAbfragen(undefined), false);
 });
 
+test("mussAbfragen: auch solange noch eine Abgabe wartet, deren Aufgabe schon anderswo erledigt ist", () => {
+  assert.equal(mussAbfragen([x, o], 1), true); // sonst bliebe „1 Abgabe wird bewertet“ stehen
+  assert.equal(mussAbfragen([x, o], 0), false);
+  assert.equal(mussAbfragen([x, o], undefined), false);
+  assert.equal(mussAbfragen(undefined, 1), false);
+});
+
 test("die beiden neuen Meldungen der Brücke sind bekannt", () => {
   assert.ok(LISTEN_MELDUNGEN.has("Diese Aufgabe wird gerade bewertet."));
   assert.ok(LISTEN_MELDUNGEN.has("Diese Aufgabe ist schon bestätigt."));
@@ -311,4 +318,157 @@ test("huelle.js: Aufgabenwahl und Weiter zeigen über `flaecheZeigen` mit Ladehi
   assert.match(zeigen, /ohneLadeHinweis\(z\.hinweis\)/);
   const direkt = js.split("\n").filter((zeile) => zeile.includes("/zeigen`") && !zeile.includes("//"));
   assert.equal(direkt.length, 1, "nur flaecheZeigen ruft /zeigen");
+});
+
+test("listeFertig: nichts mehr offen, der Turn gilt noch als aktiv, kein Lauf von „Kurs abgeben“", async () => {
+  const { listeFertig } = await import("./liste.js");
+  const f = { aufgaben: [b, x], turnState: "active", phase: "aufgabe", kursabgabe: null };
+  assert.equal(listeFertig(f), true);
+  assert.equal(listeFertig({ ...f, kursabgabe: { zustand: "fehler" } }), true);
+  assert.equal(listeFertig({ ...f, kursabgabe: { zustand: "laeuft" } }), false);
+  for (const status of ["offen", "in_bewertung", "rueckmeldung", "fehler"]) {
+    assert.equal(listeFertig({ ...f, aufgaben: [x, { status }] }), false, status);
+  }
+  assert.equal(listeFertig({ ...f, turnState: "completed" }), false);
+  assert.equal(listeFertig({ ...f, phase: "rueckmeldung" }), false); // die Rückmeldung hat „Weiter“
+  assert.equal(listeFertig({ ...f, phase: "ende" }), false);
+  assert.equal(listeFertig({ ...f, aufgaben: [] }), false);
+  assert.equal(listeFertig({ ...f, aufgaben: undefined }), false);
+});
+
+// ---- Die echte huelle.js mit einer kleinen Attrappe von DOM und Brücke ------------------------------------------
+class Knoten {
+  constructor() { Object.assign(this, { kinder: [], dataset: {}, style: {}, attribute: {}, hoerer: {}, hidden: false, value: "", text: "" }); }
+  classList = { toggle() {}, contains: () => false, add() {}, remove() {} };
+  get textContent() { return this.text + this.kinder.map((k) => (typeof k === "string" ? k : k.textContent)).join(" "); }
+  set textContent(t) { this.text = String(t ?? ""); this.kinder = []; }
+  get children() { return this.kinder; }
+  append(...k) { this.kinder.push(...k); }
+  replaceChildren(...k) { this.text = ""; this.kinder = k.filter((n) => n != null); }
+  setAttribute(k, v) { this.attribute[k] = v; }
+  addEventListener(art, f) { this.hoerer[art] = f; }
+  querySelectorAll() { return []; }
+  querySelector() { return null; }
+  focus() {}
+}
+
+/** Lädt huelle.js frisch; `bruecke(methode, pfad)` liefert [status, daten]. Die Abfrage läuft alle paar ms statt 2 s. */
+async function seiteLaden(t, bruecke, { suche = "" } = {}) {
+  const knoten = {};
+  const rufe = [];
+  let zu = false; // nach dem Test antwortet nichts mehr: die Abfrage dieser Seite läuft nicht in den nächsten hinein
+  const echt = globalThis.setTimeout;
+  const speicher = { getItem: () => null, setItem() {}, removeItem() {} };
+  const setzen = {
+    document: {
+      getElementById: (id) => (knoten[id] ??= new Knoten()), createElement: () => new Knoten(), body: new Knoten(),
+      querySelector: () => null, querySelectorAll: () => [], addEventListener() {}, visibilityState: "visible",
+    },
+    window: { localStorage: speicher, sessionStorage: speicher, addEventListener() {}, confirm: () => true },
+    location: { search: suche, origin: "http://localhost", href: `http://localhost/lernen/${suche}` },
+    sessionStorage: speicher,
+    setInterval: () => 0,
+    setTimeout: (f, ms) => echt(f, Math.min(ms, 5)),
+    fetch: async (url, { method }) => {
+      if (zu) return new Promise(() => {});
+      const pfad = url.replace("/lernen/api", "");
+      rufe.push(`${method} ${pfad}`);
+      const [status, daten] = bruecke(method, pfad);
+      return { status, ok: status < 400, headers: { get: () => null }, json: async () => daten };
+    },
+  };
+  const vorher = Object.fromEntries(Object.keys(setzen).map((k) => [k, Object.getOwnPropertyDescriptor(globalThis, k)]));
+  for (const [k, wert] of Object.entries(setzen)) Object.defineProperty(globalThis, k, { value: wert, configurable: true, writable: true });
+  t.after(async () => {
+    zu = true;
+    await new Promise((r) => echt(r, 30)); // letzte Zeitgeber der Seite auslaufen lassen
+    for (const [k, d] of Object.entries(vorher)) { if (d) Object.defineProperty(globalThis, k, d); else delete globalThis[k]; }
+  });
+  await import(`./huelle.js?lauf=${encodeURIComponent(t.name)}`);
+  return { knoten, weiter: () => rufe.filter((r) => r.endsWith("/weiter")).length, rufe, ruhe: (ms = 80) => new Promise((r) => echt(r, ms)) };
+}
+
+const AUFGABEN = [1, 2].map((nummer) => ({ nummer, task: { id: `a${nummer}`, type: "numeric", prompt: `Frage ${nummer}?`, presentation: {} } }));
+const listenStand = (status, mehr = {}) => ({
+  ablauf: "liste", aktuell: 1, wartend: 0, je_aufgabe: false, dokumente: {}, kursabgabe: null,
+  aufgaben: status.map((s, i) => ({ nummer: i + 1, status: s, urteil: null, vorbewertung_id: null, meldung: null })), ...mehr,
+});
+const listenTurn = (mehr = {}) => ({
+  session_id: "s1", session_revision: 1, state: "active", ablauf: "liste", task: AUFGABEN[0].task,
+  progress: { completed: 0, total: 2 }, summary: null, ...mehr,
+});
+const ENDE = listenTurn({ state: "completed", task: null, progress: { completed: 2, total: 2 },
+  summary: { attempted: 1, correct: 1, results: [{ ordinal: 1, score: 1, state: "correct" }] } });
+const FERTIG = ["bestaetigt", "anderswo_erledigt"];
+
+/** Brücke eines Listenkurses: `stand()` beantwortet /stand, `weiter()` beantwortet /weiter. */
+const listenBruecke = ({ stand, weiter, offen = listenStand(["in_bewertung", "offen"], { wartend: 1 }) }) => (methode, pfad) => {
+  if (pfad === "/kurse") return [200, [{ course_id: "k1", titel: "Kurs" }]];
+  if (pfad.endsWith("/oeffnen")) {
+    return [200, { kurs: { course_id: "k1", titel: "Kurs" }, begriffe: [], turn: listenTurn(), nummer: 1, flaeche: true,
+      abgeschlossen: false, stand: offen, aufgaben: AUFGABEN }];
+  }
+  if (pfad.includes("/stand")) return [200, stand()];
+  if (pfad.endsWith("/weiter")) return weiter();
+  return [200, {}];
+};
+
+for (const [art, suche, jeAufgabe] of [["ohne je_aufgabe", "", false], ["je_aufgabe", "", true], ["Gruppe", "?gruppe=7", false]]) {
+  test(`offene Seite geht selbst zum Kursende, wenn nichts mehr offen ist (${art})`, async (t) => {
+    const s = await seiteLaden(t, listenBruecke({
+      stand: () => listenStand(FERTIG, { je_aufgabe: jeAufgabe }),
+      weiter: () => [200, { turn: ENDE, ...listenStand(FERTIG, { je_aufgabe: jeAufgabe }), nummer: 2, flaeche: true }],
+    }), { suche });
+    await s.ruhe();
+    assert.equal(s.weiter(), 1);
+    const karte = s.knoten.karte.textContent;
+    assert.match(karte, /Kurs abgeschlossen/);
+    assert.match(karte, /1 von 2 Aufgaben bearbeitet, 1 davon richtig, 1 anderswo erledigt\./);
+    assert.match(karte, /Alle Aufgaben dieses Durchlaufs sind bearbeitet oder anderswo erledigt\./);
+    assert.doesNotMatch(karte, /Sie haben alle Aufgaben/);
+  });
+}
+
+test("offene Seite: eine Ablehnung führt zu keiner Schleife, erst die Aufgabenwahl versucht es erneut", async (t) => {
+  // wartend 1: die Seite fragt weiter ab, jeder Stand sagt „nichts mehr offen“.
+  const stand = () => listenStand(FERTIG, { wartend: 1 });
+  const s = await seiteLaden(t, listenBruecke({
+    stand, weiter: () => [409, { code: "session_state_conflict", meldung: "Diese Aufgabe ist schon bestätigt.", stand: stand() }],
+  }));
+  await s.ruhe(150);
+  assert.ok(s.rufe.filter((r) => r.endsWith("/stand")).length > 3, "die Abfrage läuft weiter");
+  assert.equal(s.weiter(), 1);
+  s.knoten["aufgabe-vor"].hoerer.click();
+  await s.ruhe(150);
+  assert.equal(s.weiter(), 2);
+});
+
+test("offene Seite: auch ein Turn, der aktiv bleibt, wird nicht im Kreis geholt", async (t) => {
+  const s = await seiteLaden(t, listenBruecke({
+    stand: () => listenStand(FERTIG, { wartend: 1 }),
+    weiter: () => [200, { turn: listenTurn(), ...listenStand(FERTIG, { wartend: 1 }), nummer: 2, flaeche: true }],
+  }));
+  await s.ruhe(150);
+  assert.equal(s.weiter(), 1);
+});
+
+test("offene Seite: während „Kurs abgeben“ läuft nichts, danach einmal zum Kursende", async (t) => {
+  let abfragen = 0;
+  const lauf = (zustand) => ({ zustand, aktuell: 2, gesamt: 2, meldung: null });
+  const s = await seiteLaden(t, listenBruecke({
+    stand: () => { abfragen += 1; return listenStand(FERTIG, { je_aufgabe: true, kursabgabe: lauf(abfragen < 4 ? "laeuft" : "fertig") }); },
+    weiter: () => [200, { turn: ENDE, ...listenStand(FERTIG, { je_aufgabe: true, kursabgabe: lauf("fertig") }), nummer: 2, flaeche: true }],
+  }));
+  await s.ruhe(150);
+  assert.ok(abfragen >= 4);
+  assert.equal(s.weiter(), 1);
+  assert.equal(s.rufe.indexOf("POST /sitzungen/s1/weiter") > s.rufe.lastIndexOf("GET /sitzungen/s1/stand"), true);
+});
+
+test("offene Seite: solange noch eine Aufgabe offen ist, bleibt sie in der Aufgabe", async (t) => {
+  const s = await seiteLaden(t, listenBruecke({
+    stand: () => listenStand(["anderswo_erledigt", "offen"]), weiter: () => [500, {}],
+  }));
+  await s.ruhe();
+  assert.equal(s.weiter(), 0);
 });

@@ -79,7 +79,7 @@ from .gelernt import als_eintrag as gelernt_eintrag
 from .gelernt import aus_antwort as gelernt_aus_antwort
 from .gelernt import fingerabdruck as gelernt_fingerabdruck
 from .gelernt import gelerntdaten, hat_stoff
-from .kursrueckmeldung import aus_antwort, aus_zahlen, als_text, rueckmeldungsdaten
+from .kursrueckmeldung import aus_antwort, aus_zahlen, als_text, eigene_aufgaben, rueckmeldungsdaten
 from ..services.evaluation.code_tests import TestErgebnis, Testfall, tests_laufen
 from .laeufer import ERLAUBNISSE as LAEUFER_ERLAUBNISSE
 from .laeufer import Lauf, LaeuferNichtBereit, UngueltigerAuftrag
@@ -2085,7 +2085,8 @@ class Bruecke:
         4. Beim ersten Mal: Textfassung in den Wissensordner (wie `_bericht`); steht der Bericht, die Dokumente der
            Aufgaben im Tab schliessen (eine Arbeit der Flaechenspur, nicht unter `_ablauf`; False nur geloggt).
         Ist der Bericht schon gezeigt (erneutes Oeffnen, Weiter am Kursende) und die KI-Antwort gespeichert, kommt nur
-        das Kurs-Canvas nach vorn. Ohne gespeicherte KI-Antwort wird sie erneut angefragt (im Hintergrund).
+        das Kurs-Canvas nach vorn. Ohne gespeicherte KI-Antwort wird sie erneut angefragt (im Hintergrund). Sind alle
+        Aufgaben anderswo erledigt, wird sie nie gefragt; es bleibt beim Satz aus den Zahlen.
         """
         summary = turn.get("summary")
         if not isinstance(summary, dict):
@@ -2094,13 +2095,15 @@ class Bruecke:
         ki_folgt = gespeichert is None and self._bewerter is not None and self._bewerter.aktiv
         erstmals = not sitzung.bericht_gezeigt
         if not erstmals and not ki_folgt:
-            sitzung.kurs_vorn = self._still(
-                lambda: self._auf_kurs(sitzung, lambda s: self._penecho.bereich_zeigen(s, EINZEL_RECHTECK)))
+            self._kurs_nach_vorn(sitzung)
             return
         sitzung.kurs_vorn = False
         try:
             z = self._zusammenfassung_bauen(sitzung, bilder=False)
-            ki_folgt = ki_folgt and bool(z.aufgaben)
+            ki_folgt = ki_folgt and bool(eigene_aufgaben(z.aufgaben))
+            if not erstmals and not ki_folgt:
+                self._kurs_nach_vorn(sitzung)
+                return
             z = replace(z, rueckmeldung=gespeichert or aus_zahlen(z.aufgaben))
             begriffe = self._begriffe(sitzung) or []
             nummern = tuple(a.nummer for a in z.aufgaben)
@@ -2127,6 +2130,11 @@ class Bruecke:
                 )
         except Exception as fehler:  # noqa: BLE001 - der Bericht darf das Kursende nie blockieren
             log.warning("Kursbericht nicht gezeigt: %s", _typ(fehler))
+
+    def _kurs_nach_vorn(self, sitzung: _Sitzung) -> None:
+        """Nur das Kurs-Canvas nach vorn holen: der Bericht steht schon."""
+        sitzung.kurs_vorn = self._still(
+            lambda: self._auf_kurs(sitzung, lambda s: self._penecho.bereich_zeigen(s, EINZEL_RECHTECK)))
 
     @staticmethod
     def _kurskarte_text(sitzung: _Sitzung, summary: dict[str, Any], begriffe: list[Any], k: Kursrueckmeldung | None,
@@ -2558,7 +2566,8 @@ class Bruecke:
         if sid is None:
             gestartet = _turn(self._rufe(
                 actor, "learning_session_start", "learning.session.start", course_id=kurs.course_id, schreibend=True,
-                # Teil A2: neue Durchlaeufe sind feste Listen; fortgesetzte behalten, was Learning meldet.
+                # Teil A2: neue Durchlaeufe sind feste Listen. Fortgesetzt wird nur eine eigene Sitzung der Flaeche
+                # (`herkunft`, auch im Ueberblick oben), nie eine des Browsers, des Players oder des Agenten.
                 payload={"course_revision": revision, "mode": "training", "blueprint": dict(TRAINING_BLUEPRINT),
                          "ablauf": "liste", "herkunft": HERKUNFT},
             ))
@@ -3965,6 +3974,8 @@ class Bruecke:
           Gleicht sie der unlesbaren, die der Person schon mitgeteilt wurde (sha256), zaehlt sie als nicht bearbeitet
           (leer). Sonst vorbewerten (`_mit_ki_bewertung`); lesbar: sofort bestaetigen. Nicht lesbar: nicht
           bestaetigen, die Karte auf ihr Canvas (wie nach `abgeben`) und die Aufnahme fuer diesen Lauf vormerken.
+          Lehnt Learning die Vorbewertung mit „schon abgegeben“ ab (`_SCHON_ABGEGEBEN_CODES`, etwa inzwischen anderswo
+          erledigt): nichts, wie bei `_kursabgabe_buchen`; der Lauf geht weiter.
         """
         nummer, task, sid = eintrag["nummer"], eintrag["task"], sitzung.sid
         hat_dokument = task.get("type") in _FLAECHEN_TYPEN and not self._ohne_canvas(sitzung, nummer)
@@ -3992,7 +4003,14 @@ class Bruecke:
             return self._kursabgabe_buchen(sitzung, nummer, "learning_task_answer", "learning.task.answer", revision,
                                            leer)
         payload = {"handschrift_png_base64": base64.b64encode(png).decode("ascii"), "attempt_id": eintrag["attempt_id"]}
-        vorbewertung = self._mit_ki_bewertung(sitzung, sid, revision, payload).get("vorbewertung")
+        try:
+            vorbewertung = self._mit_ki_bewertung(sitzung, sid, revision, payload).get("vorbewertung")
+        except LearningAbgelehnt as fehler:
+            if fehler.code not in _SCHON_ABGEGEBEN_CODES:
+                raise
+            log.info("Kurs abgeben: Aufgabe %d nimmt nichts mehr an (%s)", nummer, fehler.code)
+            self._unlesbar_vergessen(sid, nummer)
+            return None
         if not isinstance(vorbewertung, dict) or not isinstance(vorbewertung.get("id"), str):
             raise LearningWeg("vorbewertung")
         if vorbewertung.get("lesbar") is not True:

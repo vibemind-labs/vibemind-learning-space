@@ -4527,6 +4527,29 @@ def test_gruppen_abschluss_fest_in_der_eigenen_mappe_solo_unveraendert() -> None
         bruecke.beenden()
 
 
+def test_gruppe_weiter_beendet_kurs_wenn_der_rest_anderswo_erledigt_ist(tmp_path) -> None:
+    gk = gruppen_lern_kennung(PA, GID)
+    laeufe = Laeufe({gk: SID_GA}, n=2)
+    client, penecho, _, _ = _gruppen_bruecke(laeufe, kursende=tmp_path / "kursende.json")
+    bruecke = client.app
+    try:
+        assert client.post(f"/lernen/api/gruppen/{GID}/oeffnen").status_code == 200
+        for e in laeufe.eintraege[gk]:
+            e.update(status="anderswo_erledigt", antwort=None, vorbewertung=None)
+        fertig = {**turn(None, completed=2, revision=1, state="completed", mode="training"), "ablauf": "liste",
+                  "session_id": SID_GA, "course_id": KURS_P,
+                  "summary": {"attempted": 0, "correct": 0, "score": 0, "results": []}}
+        laeufe._turn = lambda wer: fertig  # type: ignore[method-assign]
+        for _ in range(2):
+            r = client.post(f"/lernen/api/sitzungen/{SID_GA}/weiter")
+            assert r.status_code == 200 and r.json()["turn"]["state"] == "completed", r.text
+        assert SID_GA in json.loads((tmp_path / "kursende.json").read_text(encoding="utf-8")).values()
+        karten = [a for a in penecho.aufrufe if a[0] == "schild_setzen" and a[2] == f"abschluss-{SID_GA}"]
+        assert [k[3] for k in karten] == ["Kurs abgeschlossen: Kurs B"]
+    finally:
+        bruecke.beenden()
+
+
 def test_abschluss_text_kurz_und_ohne_markdown() -> None:
     from spaces.learning.huelle.bericht import abschluss_text
 

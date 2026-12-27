@@ -714,6 +714,26 @@ test("kursErgebnis: ohne Urteil der Engine gelten die alten Grenzen; ohne Ergebn
   assert.equal(kursErgebnis({ results: "x" }), null);
 });
 
+test("Kursende mit anderswo erledigten Aufgaben: Zahl und Sätze stimmen", async () => {
+  const { anderswoErledigte, endeSatz, kursErgebnis } = await import("./aufgabe.js");
+  const s = (...states) => ({ results: states.map((state, i) => ({ ordinal: i + 1, score: 0.5, state })) });
+  const turn = (completed, summary, ablauf = "liste") => ({ ablauf, progress: { completed, total: completed }, summary });
+  // Learning zählt anderswo Erledigtes als Fortschritt, nennt es aber nicht in den Ergebnissen.
+  assert.equal(anderswoErledigte(turn(3, s("correct"))), 2);
+  assert.equal(anderswoErledigte(turn(2, s())), 2);
+  assert.equal(anderswoErledigte(turn(2, s("correct", "incorrect"))), 0);
+  assert.equal(anderswoErledigte(turn(3, s("correct"), null)), 0); // anpassend: nie
+  assert.equal(anderswoErledigte(null), 0);
+  assert.equal(anderswoErledigte({ ablauf: "liste", summary: s("correct") }), 0);
+  assert.equal(kursErgebnis(s("correct"), 1), "1 von 2 Aufgaben bearbeitet, 1 davon richtig, 1 anderswo erledigt.");
+  assert.equal(kursErgebnis(s("correct", "partial"), 2),
+    "2 von 4 Aufgaben bearbeitet, 1 davon richtig, 1 teilweise, 2 anderswo erledigt.");
+  assert.equal(kursErgebnis(s(), 2), "Alle Aufgaben sind anderswo erledigt.");
+  assert.equal(kursErgebnis(s("correct", "incorrect"), 0), "1 von 2 Aufgaben richtig.");
+  assert.equal(endeSatz(0), "Sie haben alle Aufgaben dieses Durchlaufs bearbeitet. Ihre Begriffe sehen Sie unten.");
+  assert.equal(endeSatz(1), "Alle Aufgaben dieses Durchlaufs sind bearbeitet oder anderswo erledigt. Ihre Begriffe sehen Sie unten.");
+});
+
 test("Kärtchen: die abgegebene Wahl bleibt je Sitzung und Aufgabe gemerkt (Listenkurs)", async () => {
   const { readFileSync } = await import("node:fs");
   const js = readFileSync(new URL("./huelle.js", import.meta.url), "utf8");

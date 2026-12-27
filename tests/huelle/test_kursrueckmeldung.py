@@ -48,6 +48,14 @@ def test_rueckmeldungsdaten_ohne_aufgaben_und_kaputte_begriffe() -> None:
     assert daten == {"kurs": "Kurs", "aufgaben": [], "begriffe": []}
 
 
+def test_rueckmeldungsdaten_ohne_anderswo_erledigte() -> None:
+    # Ohne Antwort und Rueckmeldung koennte die Flaechen-KI sie nur als Luecke deuten.
+    anderswo = {"ergebnis": ANDERSWO, "kernaussage": "–"}
+    daten = rueckmeldungsdaten("Kurs", [_zeile(1, **anderswo), _zeile(2), _zeile(3, **anderswo)], [])
+    assert [a["nummer"] for a in daten["aufgaben"]] == [2] and ANDERSWO not in repr(daten)
+    assert rueckmeldungsdaten("Kurs", [_zeile(1, **anderswo)], [])["aufgaben"] == []
+
+
 def test_aus_antwort_verlangt_ki_flaeche() -> None:
     gut = {"grader": "ki_flaeche", "staerken": "Brüche sicher.", "luecken": "Geraden.", "naechste_schritte": "Üben."}
     assert aus_antwort(gut) == Kursrueckmeldung("Brüche sicher.", "Geraden.", "Üben.", "ki_flaeche")

@@ -1,6 +1,6 @@
 // Bedienteil der Lern-Huelle: Aufgabenkarte neben der PenEcho-Flaeche.
 import {
-  abgabeNummerZulaessig, autoVerbindenFaellig, antwortAus, begriffAnzeige, begriffeZusammenfassen, begriffTitel, bildquelleAus, CODE_SPRACHEN, codeObergrenze, codeOhneFrage, codeVorgabe, codeWuensche, eingabeHinweis, ohneFrageHinweis,
+  abgabeNummerZulaessig, anderswoErledigte, autoVerbindenFaellig, antwortAus, begriffAnzeige, begriffeZusammenfassen, begriffTitel, bildquelleAus, CODE_SPRACHEN, codeObergrenze, codeOhneFrage, codeVorgabe, codeWuensche, eingabeHinweis, endeSatz, ohneFrageHinweis,
   erlaubnisFrage, erlaubnisStand, laengerAnbieten, laufBilder, ergebnisAus, ergebnisHinweis, fehlerText, laufText,
   flaechenHinweis, FLAECHEN_HINWEIS, formel, klartext, korrekturAntwort, kaertchenAntwort, kaertchenKennung, kaertchenPaar, kaertchenStart, kaertchenTippen, fokusZiel,
   istErledigt, KAERTCHEN_TYPEN, etiketten, kursErgebnis, kursVorwahl, leistenKnoepfe, leistenText, leistenZustand,
@@ -14,7 +14,7 @@ import {
 import {
   entwurfSperrt, entwurfText, eintragSetzen, FLAECHE_LAEDT, FLAECHE_OHNE_AUFGABE, hinweisFuerAktiv,
   KURS_ABGEBEN_RUECKFRAGE, kursAbgabeText,
-  kursAbgebenSichtbar, kursEndeLaden, LISTEN_MELDUNGEN, listenErgebnisAus, mitLadeHinweis, mussAbfragen, naechsteOffene, neueRueckmeldungen,
+  kursAbgebenSichtbar, kursEndeLaden, LISTEN_MELDUNGEN, listeFertig, listenErgebnisAus, mitLadeHinweis, mussAbfragen, naechsteOffene, neueRueckmeldungen,
   nummerAusDokument, nummerZurNachricht, ohneLadeHinweis, standAnnehmen, statusText, warteText, zusammenfassungSessionId,
 } from "./liste.js";
 
@@ -105,6 +105,7 @@ const z = {
   nachladen: null, // laufendes Nachladen von `dokumente` (Promise); es läuft nie mehr als eines
   kursabgabe: null, // Stand von „Kurs abgeben“: {zustand: laeuft|fertig|fehler, aktuell, gesamt, meldung}
   kursAbgebenBusy: false, // der Aufruf „Kurs abgeben“ ist unterwegs
+  endeVersucht: false, // „weiter“ lief schon, seit nichts mehr offen ist: `endePruefen` versucht es nicht noch einmal
   // Gruppenfläche (Teil C): Gruppe aus der Adresse; Gruppe und Person der Fläche kommen aus der Antwort der Brücke.
   gruppeId,
   flaechenAbgabe: false, // eine Abgabe aus PenEcho läuft gerade an (Doppelklick: die zweite Nachricht wird verworfen)
@@ -265,8 +266,18 @@ function standAnwenden(stand, anfrage) {
   }
   modellUebernehmen(stand);
   if (!neu.aufgaben.some((a) => a.nummer === z.gewaehlt)) z.gewaehlt = neu.aktuell;
+  if (neu.aufgaben.some((a) => !istErledigt(a.status))) z.endeVersucht = false;
   abfragePlanen();
+  queueMicrotask(endePruefen); // erst wenn der Aufrufer Turn und Phase gesetzt hat
   return true;
+}
+
+// Die letzten Aufgaben wurden anderswo erledigt (`listeFertig`): die Seite geht selbst zum Kursende. Nur ein Versuch;
+// nach einer Ablehnung erst wieder bei der nächsten Aufgabenwahl, sonst liefe er mit jeder Abfrage im Kreis.
+function endePruefen() {
+  if (z.busy || z.kursAbgebenBusy || z.endeVersucht) return;
+  if (!listeFertig({ aufgaben: z.liste?.aufgaben, turnState: z.turn?.state, phase: z.phase, kursabgabe: z.kursabgabe })) return;
+  void listenWeiter(true);
 }
 
 // `je_aufgabe`, `dokumente` und `kursabgabe` aus `/stand` und `/oeffnen`; fehlt ein Feld, bleibt der bisherige Wert.
@@ -303,7 +314,7 @@ async function begriffeNachladen() {
 // Alle 2 s, solange eine Aufgabe bewertet wird; sonst nicht.
 function abfragePlanen() {
   if (z.abfrage !== null || !z.liste) return;
-  if (!mussAbfragen(z.liste.aufgaben) && z.kursabgabe?.zustand !== "laeuft") return;
+  if (!mussAbfragen(z.liste.aufgaben, z.liste.wartend) && z.kursabgabe?.zustand !== "laeuft") return;
   const token = z.token;
   z.abfrage = setTimeout(async () => {
     z.abfrage = null;
@@ -420,6 +431,8 @@ async function aufgabeWaehlen(nummer) {
     z.hinweis = listenMeldung(r.daten);
     leisteZeigen();
   }
+  z.endeVersucht = false;
+  endePruefen();
 }
 
 function aufgabeBlaettern(schritt) {
@@ -565,6 +578,7 @@ async function listenAntworten(antwort, erlaubt = []) {
 async function listenWeiter(bannerBehalten = false) {
   const t = z.turn;
   if (!t) return;
+  z.endeVersucht = true;
   sperren(true);
   if (bannerBehalten !== true) banner("");
   const token = z.token;
@@ -970,11 +984,12 @@ async function karteBewertung() {
     type: "button", text: "Noch einmal üben", hidden: z.gruppeId !== null, // die Gruppe hat keinen neuen Durchlauf
     onclick: () => { if (!z.busy) void kursOeffnen(kurs, "neu"); },
   });
-  const ergebnis = kursErgebnis(z.turn?.summary); // die klare Zahl am Kursende
+  const anderswo = anderswoErledigte(z.turn);
+  const ergebnis = kursErgebnis(z.turn?.summary, anderswo); // die klare Zahl am Kursende
   $("karte").replaceChildren(el("section", { class: "abschluss" },
     el("h2", { text: "Kurs abgeschlossen" }),
     ergebnis ? el("p", { class: "ergebnis", text: ergebnis }) : null,
-    el("p", { text: "Sie haben alle Aufgaben dieses Durchlaufs bearbeitet. Ihre Begriffe sehen Sie unten." }),
+    el("p", { text: endeSatz(anderswo) }),
     el("div", { class: "knoepfe" }, nochmal)), el("section", { class: "bewertung" },
     el("h2", { text: "Wie fanden Sie diesen Kurs?" }),
     el("div", { class: "smileys" }, ...tasten),
@@ -1168,6 +1183,7 @@ async function kursOeffnen(kurs, aktion = "oeffnen", rahmenNeu = true) {
   z.dokumente = {};
   z.nachladen = null;
   z.kursabgabe = null;
+  z.endeVersucht = false;
   z.listenAufgaben = new Map();
   z.gewaehlt = null;
   z.verworfen = new Set();

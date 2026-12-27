@@ -91,10 +91,24 @@ export function eintragSetzen(liste, nummer, aenderung) {
   return { ...liste, aufgaben: liste.aufgaben.map((a) => (a?.nummer === nummer ? { ...a, ...aenderung } : a)) };
 }
 
-/** Die Seite fragt den Stand ab, solange eine Aufgabe bewertet wird. */
-export function mussAbfragen(aufgaben) {
+/**
+ * Die Seite fragt den Stand ab, solange eine Aufgabe bewertet wird. `wartend`: Abgaben, die die Brücke noch bewertet,
+ * auch wenn ihre Aufgabe inzwischen anderswo erledigt ist (sonst bliebe „1 Abgabe wird bewertet“ stehen).
+ */
+export function mussAbfragen(aufgaben, wartend = 0) {
+  if (!Array.isArray(aufgaben)) return false;
   // Auch solange die Brücke eine Karte noch auf die Fläche setzt: scheitert sie, kommt ihr Text als `karte`.
-  return Array.isArray(aufgaben) && aufgaben.some((a) => a?.status === "in_bewertung" || a?.karte_ausstehend === true);
+  return wartend > 0 || aufgaben.some((a) => a?.status === "in_bewertung" || a?.karte_ausstehend === true);
+}
+
+/**
+ * Nichts mehr offen, aber der Turn der Seite gilt noch als aktiv: die letzten Aufgaben wurden anderswo erledigt. Dann
+ * holt die Seite das Kursende selbst über „weiter“, denn in der Aufgabe gibt es keinen Knopf dafür. Nicht, solange
+ * „Kurs abgeben“ läuft (das endet selbst), und nicht in der Rückmeldung (dort steht „Weiter“).
+ */
+export function listeFertig({ aufgaben, turnState, phase, kursabgabe }) {
+  return Array.isArray(aufgaben) && aufgaben.length > 0 && aufgaben.every((a) => istErledigt(a?.status))
+    && turnState === "active" && phase === "aufgabe" && kursabgabe?.zustand !== "laeuft";
 }
 
 // ---- Ein Canvas je Aufgabe: Dokumentzuordnung und „Kurs abgeben“ ----------------------------------------------
