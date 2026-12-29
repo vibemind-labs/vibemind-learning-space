@@ -86,6 +86,7 @@ button:disabled { cursor: not-allowed; opacity: .45; }
 
 .karte h1, .karte h2, .block h2 { margin: 0 0 .5rem; font-size: 1.05rem; line-height: 1.4; }
 .karte .aufgabe { margin: 0 0 .75rem; font-weight: 600; }
+.karte .antwortzeile { white-space: pre-wrap; }
 .karte fieldset { margin: 0; padding: 0; border: 0; min-width: 0; }
 .option { display: flex; gap: .6rem; align-items: flex-start; margin: 0 0 .4rem; padding: .5rem .6rem; border: 1px solid #d9d6cc; border-radius: .5rem; }
 .option input { margin-top: .3rem; }

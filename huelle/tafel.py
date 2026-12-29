@@ -5,7 +5,8 @@ der die handschriftlich gelesenen Etiketten wieder auf Antwort-IDs abbildet. So 
 Board genau das, was der Leser zurueckuebersetzt. Formeln bleiben als LaTeX (`$...$`, `$$...$$`)
 im Text, PenEcho setzt sie (mixed-text.js / note-card.js). Nur wenn ein Text unausgewogene oder
 preisartige "$" enthaelt, wandelt `formel_oder_klartext` ihn in Klartext
-(`services.werkstatt.formeltext.klartext`), dann bleibt kein "$" darin.
+(`services.werkstatt.formeltext.klartext`), dann bleibt kein "$" darin. Die Zeile mit der Luecke
+behaelt ohne Mathe-Satz jedes "$", denn dort steht es fuer sich selbst (`$env:`, Betraege).
 """
 
 from __future__ import annotations
@@ -14,7 +15,7 @@ import re
 from collections.abc import Mapping, Sequence
 
 from ..contracts.beschriftung import beschriften
-from ..services.werkstatt.formeltext import klartext
+from ..services.werkstatt.formeltext import _DOLLAR, klartext
 
 # Typen, bei denen die Lernenden ein Etikett (A, B, ... / 1, 2, ...) schreiben.
 _MIT_ETIKETTEN = frozenset({"single_choice", "multiple_choice", "ordering", "matching"})
@@ -26,6 +27,17 @@ _INLINE = re.compile(r"\$(?!\s)[^$\n]*?[^$\s\\]\$(?!\d)|\$[^$\s\\]\$(?!\d)")
 # Luecken wie "___" in einer Formel sind kein TeX (doppelter Index); PenEcho zeigte die Formel dann roh.
 _LUECKE = re.compile(r"(?<!\\)_{2,}")
 _LUECKE_TEX = r"\underline{\qquad}"
+# Antwortzeile: Platzhalter der Vorlage; zum Vergleich mit dem Aufgabentext jede Schreibweise einer Luecke, dann
+# Woerter und Zeichen ohne Leerraum, "$" und Klammern der Formeln.
+_PLATZHALTER = re.compile(r"\{\{[^{}]+\}\}")
+_LUECKE_JEDE = re.compile(
+    r"\{\{[^{}]+\}\}|(?:\\?_\s*){2,}|\\underline\s*\{\s*(?:\\q?quad\s*|\\hspace\*?\s*\{[^{}]*\}\s*)+\}|…|\.{3,}"
+)
+_WORT = re.compile(r"[^\W_]+|_+|[^\s${}]")
+# Direkt vor der Beschriftung einer Zahl heisst es: sie ist dort Teil eines Terms ("3\cdot x =", "2 x =").
+_FAKTOR_DAVOR = re.compile(r"(?:^| )(?:\d+|[-+*/^·×÷−±∓⋅]|\\ (?:cdot|times|div|pm|mp|ast))$")
+# PenEcho nimmt hoechstens 2000 Zeichen je Text (penecho_mcp `_TEXT_HOECHSTENS`), 100 davon fuer die Hinweiszeile.
+_BRETT_HOECHSTENS = 1900
 
 
 def _luecken_setzen(m: re.Match[str]) -> str:
@@ -78,8 +90,56 @@ def falltext(task: Mapping[str, object]) -> str:
     return ""
 
 
+def _vergleichbar(text: str) -> str:
+    return " " + " ".join(_WORT.findall(_LUECKE_JEDE.sub(" ___ ", text))) + " "
+
+
+def _steht_in_der_aufgabe(zeile: str, prompt: str, *, zahl: bool) -> bool:
+    gesucht, text = _vergleichbar(zeile), _vergleichbar(prompt)
+    stelle = text.find(gesucht)
+    while stelle >= 0 and zahl and _FAKTOR_DAVOR.search(text[:stelle]):
+        stelle = text.find(gesucht, stelle + 1)
+    return stelle >= 0
+
+
+def antwortzeile(task: Mapping[str, object]) -> str:
+    """Der Satz eines Lueckentexts ohne gezeichnetes Fenster oder die Beschriftung einer Zahl, jede Luecke als "___".
+
+    In einer Formel steht sie in Klammern, so bleibt "x^{{a}}" gueltiges TeX. Leer bei allen anderen Aufgaben, bei
+    einer Vorlage ohne Luecke und wenn die Zeile schon in der Aufgabe steht.
+    `huelle/seite/karte.js` (`antwortzeile`) bildet dieselbe Zeile; gemeinsame Faelle:
+    tests/huelle/antwortzeile_faelle.json.
+    """
+    praesentation = task.get("presentation")
+    if not isinstance(praesentation, dict):
+        return ""
+    vorlage, einheit = praesentation.get("template"), praesentation.get("unit")
+    zeile = ""
+    if task.get("type") == "fill_in" and not praesentation.get("image"):
+        if isinstance(vorlage, str) and _PLATZHALTER.search(vorlage):
+            if praesentation.get("math") is True:
+                vorlage = _DOLLAR.sub(lambda m: _PLATZHALTER.sub("{___}", m.group(0)), vorlage)
+            zeile = _PLATZHALTER.sub("___", vorlage).strip()
+    elif task.get("type") == "numeric" and isinstance(einheit, str) and einheit.strip():
+        zeile = f"{einheit.strip()} ___"
+    vorhanden = _steht_in_der_aufgabe(zeile, str(task.get("prompt") or ""), zahl=task.get("type") == "numeric")
+    return "" if vorhanden else zeile
+
+
+def _antwortzeilen(task: Mapping[str, object]) -> list[str]:
+    """Die `antwortzeile` fuer das Brett: Formeln nur bei Mathe, sonst zeichengenau (`$env:___`)."""
+    zeile = antwortzeile(task)
+    praesentation = task.get("presentation")
+    if not zeile:
+        return []
+    if isinstance(praesentation, dict) and praesentation.get("math") is True:
+        return _zeilen(zeile)
+    return zeile.replace("\r\n", "\n").split("\n")
+
+
 def aufgabentext(task: Mapping[str, object], nummer: int, *, mit_fall: bool = True) -> str:
-    """„Aufgabe {nummer}: {prompt}“, bei Auswahl, Reihenfolge und Zuordnen gefolgt vom Etikettenblock.
+    """„Aufgabe {nummer}: {prompt}“, bei Auswahl, Reihenfolge und Zuordnen gefolgt vom Etikettenblock, bei
+    Lueckentext und Zahl von der `antwortzeile`; braechte sie den Text ueber die Grenze des Boards, fehlt sie.
 
     Der Fall (siehe `falltext`) folgt ungekuerzt als Block „Fall:“; `mit_fall=False` laesst ihn weg (das Board
     setzt ihn selbst begrenzt, siehe `PenEchoMcp.aufgabe_setzen`).
@@ -99,6 +159,9 @@ def aufgabentext(task: Mapping[str, object], nummer: int, *, mit_fall: bool = Tr
             block = _beschriftet(etiketten.optionen, optionen)
         if block:
             zeilen += [""] + block
+    zeile = _antwortzeilen(task)
+    if zeile and len("\n".join([*zeilen, "", *zeile])) <= _BRETT_HOECHSTENS:
+        zeilen += ["", *zeile]
     fall = falltext(task) if mit_fall else ""
     if fall:
         zeilen += ["", "Fall:"] + fall.split("\n")

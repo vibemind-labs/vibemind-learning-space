@@ -2,10 +2,21 @@
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
+
 import pytest
 
 from spaces.learning.contracts.beschriftung import beschriften
-from spaces.learning.huelle.tafel import aufgabentext, formel_oder_klartext, kuerzen, leistentext, rueckmeldungstext
+from spaces.learning.huelle.penecho_mcp import _HINWEIS_ERGEBNIS, _HINWEIS_LOESUNG, _TEXT_HOECHSTENS
+from spaces.learning.huelle.tafel import (
+    antwortzeile,
+    aufgabentext,
+    formel_oder_klartext,
+    kuerzen,
+    leistentext,
+    rueckmeldungstext,
+)
 
 
 def _aufgabe(typ: str, **mehr: object) -> dict[str, object]:
@@ -167,6 +178,73 @@ def test_fall_steht_bei_auswahl_nach_dem_etikettenblock() -> None:
     zeilen = aufgabentext(aufgabe, 1).splitlines()
     assert zeilen[-3:] == ["Fall:", "Muster GmbH", "Zweite Zeile"]
     assert zeilen.index("B) Zweiter") < zeilen.index("Fall:")
+
+
+# answer line: the same examples as in huelle/seite/karte.test.mjs
+
+_ORDNER = Path(__file__).parent
+_ANSICHT = json.loads((_ORDNER / "ansicht_faelle.json").read_text(encoding="utf-8"))
+_ZEILEN = json.loads((_ORDNER / "antwortzeile_faelle.json").read_text(encoding="utf-8"))
+_FAELLE = [
+    *((name, task, _ZEILEN["ansicht"].get(name, "")) for name, task in _ANSICHT.items()),
+    *((f["name"], f["task"], f["zeile"]) for f in _ZEILEN["weitere"]),
+]
+# "brett": die Zeile auf dem Brett, wo eine Formel darin anders gesetzt wird; sonst steht sie dort genau so.
+_ZEILEN_FAELLE = [pytest.param(task, zeile, _ZEILEN["brett"].get(name, zeile), id=name) for name, task, zeile in _FAELLE]
+
+
+def test_brett_texte_gehoeren_zu_einem_fall() -> None:
+    assert set(_ZEILEN["brett"]) <= {name for name, _task, _zeile in _FAELLE}
+
+
+@pytest.mark.parametrize("task, zeile, brett", _ZEILEN_FAELLE)
+def test_antwortzeile_steht_unter_dem_aufgabentext(task: dict[str, object], zeile: str, brett: str) -> None:
+    assert antwortzeile(task) == zeile
+    # Dieselbe Aufgabe als freie Frage hat nie eine Zeile: alles andere bleibt Zeichen fuer Zeichen gleich.
+    if task["type"] in ("fill_in", "numeric"):
+        ohne = aufgabentext({**task, "type": "open"}, 3, mit_fall=False)
+        assert aufgabentext(task, 3, mit_fall=False) == ohne + (f"\n\n{brett}" if brett else "")
+
+
+def test_antwortzeile_setzt_formeln_wie_die_aufgabe() -> None:
+    assert aufgabentext(_ANSICHT["fill_in_formel"], 2) == (
+        "Aufgabe 2: Leiten Sie $f(x) = x^2$ ab.\n\n" r"Es gilt $f'(x) = {\underline{\qquad}} + 0$."
+    )
+    vorlage = "Aus \\$5 und $x^2$ wird {{a}}, $y = {{a}}$"
+    mathe = _aufgabe("fill_in", presentation={"template": vorlage, "math": True})
+    assert aufgabentext(mathe, 2) == "Aufgabe 2: Was gilt?\n\nAus 5 und x² wird ___, y = ___"
+    ohne = _aufgabe("fill_in", presentation={"template": vorlage})
+    assert aufgabentext(ohne, 2) == "Aufgabe 2: Was gilt?\n\nAus \\$5 und $x^2$ wird ___, $y = ___$"
+
+
+@pytest.mark.parametrize("mathe", [False, True])
+def test_antwortzeile_bringt_den_brett_text_nie_ueber_die_grenze(mathe: bool) -> None:
+    hinweis = max(len(_HINWEIS_ERGEBNIS), len(_HINWEIS_LOESUNG))
+    prompt = "P" * 1000
+    laengen = []
+    for n in range(700, 1100):
+        aufgabe = _aufgabe("fill_in", prompt=prompt, presentation={"template": "v" * n + " ${{a}}$", "math": mathe})
+        text = aufgabentext(aufgabe, 12, mit_fall=False)
+        if text != f"Aufgabe 12: {prompt}":
+            laengen.append(len(f"{text}\n\n") + hinweis)
+    # Passt sie, steht sie da; passt sie nicht, fehlt nur sie.
+    assert _TEXT_HOECHSTENS - 60 < max(laengen) <= _TEXT_HOECHSTENS and len(laengen) < 400
+
+
+def test_langer_aufgabentext_bleibt_auch_ohne_platz_fuer_die_zeile() -> None:
+    prompt = "P" * 2500
+    assert aufgabentext(_aufgabe("numeric", prompt=prompt, presentation={"unit": "x ="}), 1) == f"Aufgabe 1: {prompt}"
+
+
+def test_antwortzeile_steht_vor_dem_fall() -> None:
+    aufgabe = _aufgabe("numeric", presentation={"unit": "Gewinn:", "fall": "Muster GmbH"})
+    assert aufgabentext(aufgabe, 3) == "Aufgabe 3: Was gilt?\n\nGewinn: ___\n\nFall:\nMuster GmbH"
+
+
+@pytest.mark.parametrize("darstellung", [None, "x", {"template": 7}, {"unit": 7}])
+def test_antwortzeile_ohne_lesbare_darstellung(darstellung: object) -> None:
+    for typ in ("fill_in", "numeric"):
+        assert antwortzeile({"type": typ, "prompt": None, "presentation": darstellung}) == ""
 
 
 def test_leerer_fall_aendert_nichts() -> None:

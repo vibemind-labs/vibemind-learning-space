@@ -18,10 +18,12 @@ from pydantic import BaseModel, Field
 from sqlalchemy import inspect, text
 
 from spaces.learning.contracts.course_factory_api import ApiErrorV1
+from spaces.learning.deployment.ansicht_routes import router as ansicht_router
 from spaces.learning.deployment.course_factory_routes import (
     router as course_factory_router,
 )
 from spaces.learning.deployment.health import HealthService
+from spaces.learning.deployment.kursseite_routes import router as kursseite_router
 from spaces.learning.deployment.lernsequenz_routes import router as lernsequenz_router
 from spaces.learning.deployment.bewertungen_routes import router as bewertungen_router
 from spaces.learning.deployment.notizen_routes import router as notizen_router
@@ -169,6 +171,8 @@ app.include_router(bewertungen_router)
 app.include_router(quellen_router)
 app.include_router(zeichnen_router)
 app.include_router(werkstatt_router)
+app.include_router(kursseite_router)
+app.include_router(ansicht_router)
 
 
 def _correlation(request: Request) -> UUID | None:

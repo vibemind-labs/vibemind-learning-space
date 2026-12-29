@@ -16,7 +16,7 @@ import httpx
 import pytest
 
 from spaces.learning.claw import server, werkzeuge
-from spaces.learning.claw.freigabe import FreigabeStore
+from spaces.learning.claw.freigabe import FreigabeAbgelehnt, FreigabeStore
 from spaces.learning.claw.learning_client import LearningClient
 
 KEY = "k" * 40
@@ -45,6 +45,7 @@ class Fake:
     def __init__(self) -> None:
         self.requests: list[httpx.Request] = []
         self.blockiert = False
+        self.fehler: httpx.Response | None = None
 
     def handle(self, request: httpx.Request) -> httpx.Response:
         self.requests.append(request)
@@ -52,6 +53,8 @@ class Fake:
         if request.method == "POST" and path == f"/api/v1/werkstatt/kurse/{COURSE}/freigabe":
             return httpx.Response(201, json=_vorbereitet(self.blockiert))
         if request.method == "POST" and path == f"/api/v1/werkstatt/freigaben/{FREIGABE}/freigeben":
+            if self.fehler is not None:
+                return self.fehler
             return httpx.Response(200, json={
                 "freigabe_id": FREIGABE, "learnhouse_revision": 8, "aktualisiert": 0, "neu": 1,
                 "unveroeffentlicht": 0, "katalog": {"items": 1, "konzepte": 1, "lernstand_uebernommen": 0},
@@ -194,14 +197,76 @@ def test_werkstatt_freigeben_gibt_einmal_mit_publisher_rolle_frei(fake: Fake, br
 
 
 def test_werkstatt_freigeben_wartet_laenger_als_andere_aufrufe(fake: Fake, browser) -> None:
-    # Writing LearnHouse and the practice catalog can take longer than a normal request.
+    # Preparing re-checks every task, releasing writes LearnHouse and the practice catalog: both
+    # can take longer than a normal request.
     werkzeuge.werkstatt_freigabe_anzeigen(COURSE)
     vorbereiten = fake.requests[-1]
     werkzeuge.werkstatt_freigeben(_geheimnis(browser))
     freigeben = fake.requests[-1]
     assert freigeben.url.path.endswith("/freigeben")
     assert freigeben.extensions["timeout"]["read"] == 120
-    assert vorbereiten.extensions["timeout"]["read"] == 30
+    assert vorbereiten.extensions["timeout"]["read"] == 120
+    werkzeuge.werkstatt_kurs_zeigen(COURSE)
+    assert fake.requests[-1].extensions["timeout"]["read"] == 30
+
+
+def test_nicht_moegliche_pruefung_verbraucht_die_zustimmung_nicht(
+    fake: Fake, browser, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    uhr = [1000.0]
+    monkeypatch.setattr(werkzeuge, "_freigaben", FreigabeStore(clock=lambda: uhr[0]))
+    werkzeuge.werkstatt_freigabe_anzeigen(COURSE)
+    geheimnis = _geheimnis(browser)
+    ref = werkzeuge._freigaben.holen(geheimnis).approval_ref
+    fake.fehler = httpx.Response(503, json={"code": "pruefung_nicht_moeglich", "message": "x"})
+    erster = werkzeuge.werkstatt_freigeben(geheimnis)
+    assert erster["ok"] is False and "nachrechnen" in erster["fehler"]
+    # Still the same approval with its old end, and good for one release.
+    assert werkzeuge._freigaben.holen(geheimnis).approval_ref == ref
+    fake.fehler = None
+    assert werkzeuge.werkstatt_freigeben(geheimnis)["ok"] is True
+    assert werkzeuge.werkstatt_freigeben(geheimnis)["ok"] is False
+    assert sum(r.url.path.endswith("/freigeben") for r in fake.requests) == 2
+
+    werkzeuge.werkstatt_freigabe_anzeigen(COURSE)
+    spaet = _geheimnis(browser)
+    fake.fehler = httpx.Response(503, json={"code": "pruefung_nicht_moeglich", "message": "x"})
+    werkzeuge.werkstatt_freigeben(spaet)
+    uhr[0] += 601
+    with pytest.raises(FreigabeAbgelehnt):
+        werkzeuge._freigaben.holen(spaet)
+
+
+@pytest.mark.parametrize("antwort", [
+    httpx.Response(503, json={"code": "dependency_unavailable", "message": "x"}),
+    httpx.Response(503, text="kaputt"),
+    httpx.Response(500, json={"code": "pruefung_nicht_moeglich", "message": "x"}),
+    httpx.Response(422, json={"code": "freigabe_blockiert", "message": "x"}),
+])
+def test_andere_fehler_verbrauchen_die_zustimmung(fake: Fake, browser, antwort: httpx.Response) -> None:
+    werkzeuge.werkstatt_freigabe_anzeigen(COURSE)
+    geheimnis = _geheimnis(browser)
+    fake.fehler = antwort
+    assert werkzeuge.werkstatt_freigeben(geheimnis)["ok"] is False
+    with pytest.raises(FreigabeAbgelehnt):
+        werkzeuge._freigaben.holen(geheimnis)
+
+
+def test_fachwechsel_nach_dem_vorbereiten_sagt_was_zu_tun_ist(fake: Fake, browser) -> None:
+    werkzeuge.werkstatt_freigabe_anzeigen(COURSE)
+    fake.fehler = httpx.Response(409, json={"code": "fach_geaendert", "message": "x"})
+    antwort = werkzeuge.werkstatt_freigeben(_geheimnis(browser))
+    assert antwort["ok"] is False
+    assert "Fach" in antwort["fehler"] and "erneut anzeigen" in antwort["fehler"]
+
+
+def test_zurueckholen_wartet_auf_das_nachrechnen(fake: Fake) -> None:
+    werkzeuge.werkstatt_zurueckholen("t1", 1)
+    assert fake.requests[-1].url.path.endswith("/zurueckholen")
+    assert fake.requests[-1].extensions["timeout"]["read"] == 120
+    werkzeuge.werkstatt_aufgabe_aendern("t1", 1, {"prompt": "x"}, "Tippfehler")
+    assert fake.requests[-1].method == "PATCH"
+    assert fake.requests[-1].extensions["timeout"]["read"] == 120
 
 
 def test_kurs_und_werkstatt_geheimnisse_sind_getrennt(fake: Fake, browser) -> None:

@@ -2599,37 +2599,9 @@ class AdaptiveSessionService:
             .limit(1)
         )
 
-    @classmethod
-    def _public_task(cls, item: AdaptiveItem, session_id: str) -> PublicTask:
-        # Stored orders of old rows were recomputable from public ids and the table is
-        # append-only, so the shown order is decided here: keyed, stable within a session.
-        salz = f"{session_id}:{item.id}"
-        expected = item.expected_answer if isinstance(item.expected_answer, dict) else {}
-        order = expected.get("order") if item.item_type == "ordering" else None
-        options = zufall.verdeckt_sortiert(
-            list(cls._options(item)), salz, lambda o: o.id, order if isinstance(order, list) else None,
-        )
-        presentation = cls._presentation(item)
-        right = presentation.get("right")
-        if item.item_type == "matching" and isinstance(right, list):
-            pairs = expected.get("pairs")
-            left = presentation.get("left")
-            aligned = None
-            if isinstance(pairs, dict) and isinstance(left, list):
-                aligned = [pairs.get(e.get("id")) for e in left if isinstance(e, dict)]
-            presentation = {**presentation, "right": zufall.verdeckt_sortiert(
-                right, salz, lambda r: r.get("id") if isinstance(r, dict) else r, aligned,
-            )}
-        return PublicTask(
-            id=item.id,
-            type=item.item_type,
-            prompt=cls._string_config(item, "prompt"),
-            options=tuple(options),
-            difficulty=item.difficulty,
-            representation=cls._representation(item),
-            source_refs=cls._anzeige_refs(item),
-            presentation=presentation,
-        )
+    @staticmethod
+    def _public_task(item: AdaptiveItem, session_id: str) -> PublicTask:
+        return oeffentliche_aufgabe(item, f"{session_id}:{item.id}")
 
     @classmethod
     def _anzeige_refs(cls, item: AdaptiveItem) -> tuple[str, ...]:
@@ -2745,6 +2717,40 @@ class AdaptiveSessionService:
     @staticmethod
     def _aware(value: datetime) -> datetime:
         return value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
+
+
+def oeffentliche_aufgabe(item: AdaptiveItem, salz: str) -> PublicTask:
+    """The task as learners get it, never with its solution. The item may exist in memory only."""
+    # Stored orders of old rows were recomputable from public ids and the table is
+    # append-only, so the shown order is decided here: keyed, stable for one `salz`
+    # (when practising: the session and the item).
+    expected = item.expected_answer if isinstance(item.expected_answer, dict) else {}
+    order = expected.get("order") if item.item_type == "ordering" else None
+    options = zufall.verdeckt_sortiert(
+        list(AdaptiveSessionService._options(item)), salz, lambda o: o.id,
+        order if isinstance(order, list) else None,
+    )
+    presentation = AdaptiveSessionService._presentation(item)
+    right = presentation.get("right")
+    if item.item_type == "matching" and isinstance(right, list):
+        pairs = expected.get("pairs")
+        left = presentation.get("left")
+        aligned = None
+        if isinstance(pairs, dict) and isinstance(left, list):
+            aligned = [pairs.get(e.get("id")) for e in left if isinstance(e, dict)]
+        presentation = {**presentation, "right": zufall.verdeckt_sortiert(
+            right, salz, lambda r: r.get("id") if isinstance(r, dict) else r, aligned,
+        )}
+    return PublicTask(
+        id=item.id,
+        type=item.item_type,
+        prompt=AdaptiveSessionService._string_config(item, "prompt"),
+        options=tuple(options),
+        difficulty=item.difficulty,
+        representation=AdaptiveSessionService._representation(item),
+        source_refs=AdaptiveSessionService._anzeige_refs(item),
+        presentation=presentation,
+    )
 
 
 def _turn_feedback(

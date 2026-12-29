@@ -1,0 +1,143 @@
+{
+  "ansicht": {
+    "fill_in_ohne_fenster": "Eine Woche hat ___ Tage.",
+    "fill_in_formel": "Es gilt $f'(x) = {___} + 0$.",
+    "numeric": "x = ___"
+  },
+  "brett": {
+    "fill_in_formel": "Es gilt $f'(x) = {\\underline{\\qquad}} + 0$.",
+    "Lücke als Hochzahl und als Zähler, in der Formel geklammert": "Aus ___ wird $x^{\\underline{\\qquad}}$ oder $\\frac{\\underline{\\qquad}}{2}$."
+  },
+  "weitere": [
+    {
+      "name": "mehrere Lücken, der Name der Lücke bleibt weg",
+      "task": { "type": "fill_in", "prompt": "Ergänzen Sie.", "presentation": { "template": " {{sieben}} Tage sind eine {{woche}}, {{sieben}} Nächte auch. " } },
+      "zeile": "___ Tage sind eine ___, ___ Nächte auch."
+    },
+    {
+      "name": "Befehl ohne gezeichnetes Fenster, mehrzeilig",
+      "task": { "type": "fill_in", "prompt": "Ergänzen Sie den Befehl.", "presentation": { "template": "cd Dokumente\n{{befehl}} notiz.txt", "shell": "powershell" } },
+      "zeile": "cd Dokumente\n___ notiz.txt"
+    },
+    {
+      "name": "Lücke als Hochzahl und als Zähler, in der Formel geklammert",
+      "task": { "type": "fill_in", "prompt": "Ergänzen Sie.", "presentation": { "template": "Aus {{a}} wird $x^{{b}}$ oder $\\frac{{c}}{2}$.", "math": true } },
+      "zeile": "Aus ___ wird $x^{___}$ oder $\\frac{___}{2}$."
+    },
+    {
+      "name": "Dollarzeichen im Befehl sind keine Formel",
+      "task": { "type": "fill_in", "prompt": "Ergänzen Sie.", "presentation": { "template": "$a = {{b}}; $c", "shell": "powershell" } },
+      "zeile": "$a = ___; $c"
+    },
+    {
+      "name": "Umgebungsvariable mit Lücke",
+      "task": { "type": "fill_in", "prompt": "Ergänzen Sie.", "presentation": { "template": "Get-Item $env:{{b}}", "shell": "powershell" } },
+      "zeile": "Get-Item $env:___"
+    },
+    {
+      "name": "Dollarzeichen als Währung, mehrfacher Leerraum",
+      "task": { "type": "fill_in", "prompt": "Ergänzen Sie.", "presentation": { "template": "Preis  {{a}} $ statt 5 $" } },
+      "zeile": "Preis  ___ $ statt 5 $"
+    },
+    {
+      "name": "mit gezeichnetem Fenster",
+      "task": { "type": "fill_in", "prompt": "Ergänzen Sie den Befehl.", "presentation": { "template": "{{befehl}} notiz.txt", "shell": "powershell", "image": "/lernen/api/medien/bild.png" } },
+      "zeile": ""
+    },
+    {
+      "name": "Satz steht in der Aufgabe, anderer Leerraum und längerer Strich",
+      "task": { "type": "fill_in", "prompt": "Ergänzen Sie:\nEine  Woche hat\n_____ Tage.", "presentation": { "template": "Eine Woche hat {{anzahl}} Tage." } },
+      "zeile": ""
+    },
+    {
+      "name": "Satz steht in der Aufgabe, Lücke als Platzhalter",
+      "task": { "type": "fill_in", "prompt": "Ergänzen Sie: Eine Woche hat {{x}} Tage.", "presentation": { "template": "Eine Woche hat {{anzahl}} Tage." } },
+      "zeile": ""
+    },
+    {
+      "name": "Satz steht in der Aufgabe, Lücke als Punkte",
+      "task": { "type": "fill_in", "prompt": "Ergänzen Sie: Eine Woche hat … Tage.", "presentation": { "template": "Eine Woche hat {{anzahl}} Tage." } },
+      "zeile": ""
+    },
+    {
+      "name": "Satz steht in der Aufgabe, Lücke als Strich in der Formel",
+      "task": { "type": "fill_in", "prompt": "Ergänzen Sie $f'(x)=\\underline{\\qquad}$ richtig.", "presentation": { "template": "$f'(x) = {{a}}$", "math": true } },
+      "zeile": ""
+    },
+    {
+      "name": "Satz steht in der Aufgabe, Lücke mit geschützten Strichen",
+      "task": { "type": "fill_in", "prompt": "Ergänzen Sie: $x = \\_\\_\\_$", "presentation": { "template": "$x = {{a}}$", "math": true } },
+      "zeile": ""
+    },
+    {
+      "name": "Aufgabe nennt den Satz ohne die Lücke",
+      "task": { "type": "fill_in", "prompt": "Wie viele Tage hat eine Woche? Eine Woche hat Tage.", "presentation": { "template": "Eine Woche hat {{anzahl}} Tage." } },
+      "zeile": "Eine Woche hat ___ Tage."
+    },
+    {
+      "name": "Vorlage ohne Lücke",
+      "task": { "type": "fill_in", "prompt": "Ergänzen Sie.", "presentation": { "template": "Eine Woche hat sieben Tage." } },
+      "zeile": ""
+    },
+    {
+      "name": "Lückentext ohne Vorlage",
+      "task": { "type": "fill_in", "prompt": "Ergänzen Sie.", "presentation": {} },
+      "zeile": ""
+    },
+    {
+      "name": "Beschriftung als Formel",
+      "task": { "type": "numeric", "prompt": "Bestimmen Sie die Nullstelle.", "presentation": { "unit": " $x_0 =$ ", "math": true } },
+      "zeile": "$x_0 =$ ___"
+    },
+    {
+      "name": "Beschriftung mit Lücke steht in der Aufgabe",
+      "task": { "type": "numeric", "prompt": "Lösen Sie $2x = 6$. Es gilt $x=___$.", "presentation": { "unit": "x =", "math": true } },
+      "zeile": ""
+    },
+    {
+      "name": "Beschriftung ist nur das Ende eines anderen Wortes",
+      "task": { "type": "numeric", "prompt": "Tragen Sie ein: max = ___", "presentation": { "unit": "x =" } },
+      "zeile": "x = ___"
+    },
+    {
+      "name": "Beschriftung hinter einem Malzeichen in der Formel",
+      "task": { "type": "numeric", "prompt": "Rechnen Sie: $3\\cdot x = ...$", "presentation": { "unit": "x =", "math": true } },
+      "zeile": "x = ___"
+    },
+    {
+      "name": "Beschriftung hinter einer Zahl",
+      "task": { "type": "numeric", "prompt": "Rechnen Sie: 2 x = ___", "presentation": { "unit": "x =" } },
+      "zeile": "x = ___"
+    },
+    {
+      "name": "Beschriftung hinter einem Minus",
+      "task": { "type": "numeric", "prompt": "Rechnen Sie: 5 − x = ___", "presentation": { "unit": "x =" } },
+      "zeile": "x = ___"
+    },
+    {
+      "name": "Beschriftung erst hinter einer Zahl, dann allein",
+      "task": { "type": "numeric", "prompt": "Aus 2 x = ___ x = ___", "presentation": { "unit": "x =" } },
+      "zeile": ""
+    },
+    {
+      "name": "Beschriftung hinter einem Doppelpunkt",
+      "task": { "type": "numeric", "prompt": "Lösen Sie 2x = 6: x = ___", "presentation": { "unit": "x =" } },
+      "zeile": ""
+    },
+    {
+      "name": "leere Beschriftung",
+      "task": { "type": "numeric", "prompt": "Bestimmen Sie die Nullstelle.", "presentation": { "unit": "  " } },
+      "zeile": ""
+    },
+    {
+      "name": "keine Beschriftung",
+      "task": { "type": "numeric", "prompt": "Bestimmen Sie die Nullstelle.", "presentation": {} },
+      "zeile": ""
+    },
+    {
+      "name": "andere Art mit denselben Feldern",
+      "task": { "type": "open", "prompt": "Beschreiben Sie.", "presentation": { "template": "Eine {{a}}", "unit": "x =" } },
+      "zeile": ""
+    }
+  ]
+}

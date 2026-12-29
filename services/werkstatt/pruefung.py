@@ -5,8 +5,11 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping, Sequence
+from functools import partial
 from typing import Any, TypedDict
 from uuid import NAMESPACE_URL, uuid5
+
+from pydantic import ValidationError
 
 from spaces.learning.services.course_factory.chapter_verification import keyed_source_refs
 from spaces.learning.services.course_factory.quality_gate import (
@@ -27,6 +30,7 @@ from spaces.learning.services.werkstatt.graph import (
     graphen_zeichnen,
 )
 from spaces.learning.services.werkstatt.inhalt import (
+    LUECKE_OHNE_ANTWORT,
     AufgabeInhalt,
     Code,
     Fach,
@@ -46,8 +50,14 @@ from spaces.learning.services.werkstatt.nachrechnen import (
     ERLAUBTE_NAMEN,
     MAX_ZIFFERN,
     NachrechnenFehler,
+    ist_fluechtig,
     nachrechnen,
 )
+from spaces.learning.services.werkstatt.rechenplaetze import mit_wiederholung
+
+# Time limits of the second try after a passing failure.
+_ZAHL_WIEDERHOLUNG_S = 30.0
+_GRAPH_WIEDERHOLUNG_S = 60.0
 
 
 class Befund(TypedDict):
@@ -108,6 +118,12 @@ _TEXTE = {
         "Bei mindestens einem Paar passt der rechte Graph nicht zur angegebenen Beziehung, "
         "er ist also nicht die Ableitung des linken beziehungsweise nicht gleich; bitte Terme oder Paare berichtigen."
     ),
+    "quellen_nicht_bereit": "Die Quellen des Kurses sind gerade nicht lesbar, daher ließ sich die Lektion nicht prüfen.",
+    "pruefung_nicht_moeglich": (
+        "Diese Aufgabe ließ sich gerade nicht nachrechnen. Bitte versuchen Sie es gleich noch einmal. "
+        "Bleibt das so, vereinfachen Sie bitte die Rechnung."
+    ),
+    "inhalt_ungueltig": "Der gespeicherte Inhalt der Aufgabe ist ungültig und lässt sich nicht prüfen.",
 }
 
 
@@ -170,6 +186,14 @@ def _text_codes(inhalt: AufgabeInhalt, fach: Fach = "terminal") -> list[str]:
 
 def _befund(code: str) -> Befund:
     return {"code": code, "text": _TEXTE.get(code, "Die Prüfung hat ein Problem gefunden.")}
+
+
+def mit_grund(satz: str, error: ValidationError) -> str:
+    """`satz`, followed by the reason where there is a readable one. Never the validator's own
+    words: they are not made for people and can repeat the content."""
+    if any(e["type"] == LUECKE_OHNE_ANTWORT for e in error.errors(include_input=False)):
+        return f"{satz} {_TEXTE['cloze_blank_empty']}"
+    return satz
 
 
 def _als_aktivitaet(inhalt: Quiz | Offen | Fall | Skizze | Code) -> ActivityDraft:
@@ -235,18 +259,23 @@ def _aufgabe_codes(inhalt: AufgabeInhalt) -> list[str]:
     return []
 
 
+def ist_modellbefund(code: str) -> bool:
+    """Whether a finding came out of a model run, so the content alone cannot give it again."""
+    return code.startswith("pruefer_") or code == "kind_abweichend"
+
+
 def pruefer_befunde_behalten(
     felder: Mapping[str, object], vorherige: Sequence[Mapping[str, Any]], neue: list[Befund]
 ) -> list[Befund]:
-    """Changing a task re-checks it without the reviewer model, which drops the reviewer's findings
-    (`pruefer_*`): right for a change of content, which the reviewer has not seen. A change of
-    `testlauf` alone leaves the content as the reviewer saw it, so its findings stay."""
+    """Changing a task re-checks it without a model, which drops the models' findings: right for a
+    change of content, which the reviewer has not seen. A change of `testlauf` alone leaves the
+    content as the reviewer saw it, so its findings stay."""
     if set(felder) != {"testlauf"}:
         return neue
     behalten = [
         {"code": str(b.get("code")), "text": str(b.get("text") or "")}
         for b in vorherige
-        if str(b.get("code", "")).startswith("pruefer_")
+        if ist_modellbefund(str(b.get("code", "")))
     ]
     return neue + behalten
 
@@ -266,9 +295,11 @@ def code_testlauf_codes(inhalt: Code) -> list[str]:
 def _zahl_codes(inhalt: Zahl) -> list[str]:
     """Recompute the calculation (child process, time limit); the stated value must match it."""
     try:
-        ergebnis = nachrechnen(inhalt.rechnung)
-    except NachrechnenFehler:
-        return ["zahl_unpruefbar"]
+        ergebnis = mit_wiederholung(
+            partial(nachrechnen, inhalt.rechnung), wiederholung_s=_ZAHL_WIEDERHOLUNG_S
+        )
+    except NachrechnenFehler as fehler:
+        return ["pruefung_nicht_moeglich" if ist_fluechtig(str(fehler)) else "zahl_unpruefbar"]
     return [] if abs(ergebnis - inhalt.value) <= inhalt.tolerance else ["zahl_falsch"]
 
 
@@ -288,7 +319,10 @@ def _graph_codes(inhalt: Zuordnung) -> list[str]:
         return []
     codes: list[str] = []
     try:
-        bilder = [g.png for g in graphen_zeichnen(links + rechts)]
+        gezeichnet = mit_wiederholung(
+            partial(graphen_zeichnen, links + rechts), wiederholung_s=_GRAPH_WIEDERHOLUNG_S
+        )
+        bilder = [g.png for g in gezeichnet]
         links_png, rechts_png = bilder[: len(links)], bilder[len(links):]
         if len(set(links_png)) != len(links_png) or len(set(rechts_png)) != len(rechts_png):
             codes.append("matching_duplicate")
@@ -299,9 +333,11 @@ def _graph_codes(inhalt: Zuordnung) -> list[str]:
             for p in inhalt.pairs
             if p.left_graph is not None and p.right_graph is not None
         ]
-        stimmt = beziehung_pruefen(paare, inhalt.beziehung)
-    except GraphFehler:
-        return codes + ["graph_ungueltig"]
+        stimmt = mit_wiederholung(
+            partial(beziehung_pruefen, paare, inhalt.beziehung), wiederholung_s=_GRAPH_WIEDERHOLUNG_S
+        )
+    except GraphFehler as fehler:
+        return codes + ["pruefung_nicht_moeglich" if ist_fluechtig(str(fehler)) else "graph_ungueltig"]
     return codes if all(stimmt) else codes + ["graph_beziehung_falsch"]
 
 

@@ -12,6 +12,7 @@ from spaces.learning.services.werkstatt.inhalt import inhalt_lesen
 from spaces.learning.services.werkstatt.katalog import _item_felder
 from spaces.learning.tests.unit.test_werkstatt_freigabe import (
     COURSE,
+    QUELLEN,
     _aufgabe,
     _befund,
     _code,
@@ -121,7 +122,7 @@ async def test_freigabe_liefert_die_gezeigten_regeln_aus_nicht_die_spaeteren(tmp
     s = _store(tmp_path)
     _aufgabe(s, _quiz())
     erste = _vorbereiten(s)
-    await freigabe_ausfuehren(s, FakeGateway(), erste["freigabe_id"], approval_ref="k1", learnhouse_revision=1)
+    await freigabe_ausfuehren(s, FakeGateway(), erste["freigabe_id"], approval_ref="k1", learnhouse_revision=1, quellen=QUELLEN)
 
     s.kurs_aendern(COURSE, code_regeln={"pakete": "ohne_frage"})
     v = _vorbereiten(s, revision=2)
@@ -129,7 +130,8 @@ async def test_freigabe_liefert_die_gezeigten_regeln_aus_nicht_die_spaeteren(tmp
     s.kurs_aendern(COURSE, code_regeln={"pakete": "nie"})
     katalog = Katalog()
     r = await freigabe_ausfuehren(
-        s, FakeGateway(), v["freigabe_id"], approval_ref="k2", learnhouse_revision=2, katalog=katalog)
+        s, FakeGateway(), v["freigabe_id"], approval_ref="k2", learnhouse_revision=2,
+        quellen=QUELLEN, katalog=katalog)
 
     assert r["learnhouse_revision"] == 3
     assert katalog.aufrufe[0]["code_regeln"] == {"pakete": "ohne_frage"}

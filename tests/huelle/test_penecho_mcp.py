@@ -774,6 +774,42 @@ def test_aufgabe_setzen_mit_ergebnisfeld_zwei_aufrufe_feste_ids(zustand: Path) -
     assert text["text"] == "Aufgabe 3: x\n\nIhr Ergebnis schreiben Sie in das blau umrandete Lösungsfeld."
 
 
+def test_geaenderter_aufgabentext_bekommt_eine_eigene_kennung(zustand: Path) -> None:
+    # Die Aufgabe steht nicht mehr an ihrem Platz (verschoben oder geloescht) und ihr Text ist inzwischen ein anderer.
+    fake = FeldFake()
+    c = _client(zustand, fake)
+    kennung = "t" * 200
+    for text in ("Rechne", "Rechne", "Rechne\n\nx = ___", "Rechne\n\nx = ___"):
+        c.aufgabe_setzen("sess-1", kennung, text, 3)
+    texte = [a["arguments"] for a in fake.aufrufe("penecho_edit_canvas") if a["arguments"]["action"] == "create_text"]
+    fest = f"aufgabe-{kennung}-3"[:128]
+    eigene = texte[3]["requestId"]
+    assert [t["requestId"] for t in texte] == [fest, fest, fest, eigene, fest, eigene]
+    assert eigene != fest and len(eigene) <= 128
+    assert texte[3]["text"] == "Aufgabe 3: Rechne\n\nx = ___" and texte[3]["region"] == textfeld(3)
+
+
+def test_geaenderter_aufgabentext_auf_belegtem_platz(zustand: Path) -> None:
+    fake = FeldFake()
+
+    def belegt(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        args = body.get("params", {}).get("arguments", {})
+        if args.get("action") == "create_text" and "region" in args and fake.konflikt(body) is None:
+            fake.anfragen.append((body, request.headers))
+            sc = {"code": "LAYOUT_CONFLICT", "message": "m", "details": {"obstacles": []}}
+            return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": {
+                "isError": True, "structuredContent": sc, "content": []}})
+        return fake(request)
+
+    c = PenEchoMcp(zustand, transport=httpx.MockTransport(belegt))
+    c.aufgabe_setzen("sess-1", "t1", "Rechne", 3)
+    c.aufgabe_setzen("sess-1", "t1", "Rechne neu", 3)
+    letzter = [a["arguments"] for a in fake.aufrufe("penecho_edit_canvas") if a["arguments"]["action"] == "create_text"][-1]
+    assert letzter["text"] == "Aufgabe 3: Rechne neu" and "region" not in letzter
+    assert letzter["requestId"].startswith("aufgabe-t1-3-frei-")
+
+
 def test_aufgaben_bleiben_unter_penechos_textgrenze(zustand: Path) -> None:
     # Abnahme 06.11. (F15): PenEcho nimmt je Flaeche hoechstens 50 Texte (canvasDocumentsCapacity,
     # auch MAX_VISIBLE_TEXT_BOXES fuer die Lernenden). Mit Feld-Schild brauchte jede Aufgabe 3 Texte,

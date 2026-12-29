@@ -5,11 +5,14 @@ from __future__ import annotations
 
 from sqlalchemy import update
 
+from spaces.learning.services.werkstatt.befunde import Quellen
 from spaces.learning.services.werkstatt.freigabe import werkstatt_schluessel
 from spaces.learning.services.werkstatt.models import WerkstattAufgabe
 from spaces.learning.services.werkstatt.uebernahme import herkunft_nachtragen
 
 from test_werkstatt_uebernahme import COURSE, _draft, _setup, _uebernehmen
+
+QUELLEN = Quellen((), ())
 
 
 def _leeren(factory) -> None:
@@ -140,7 +143,7 @@ def _vorbereiten(store, entwurf=None, revision=4):
 
     extra = {} if entwurf is None else {"entwurf": entwurf}
     return freigabe_vorbereiten(
-        store, COURSE, autor="kursleitung-a", learnhouse_revision=revision, **extra
+        store, COURSE, autor="kursleitung-a", learnhouse_revision=revision, quellen=QUELLEN, **extra
     )
 
 
@@ -196,6 +199,27 @@ def test_erste_freigabe_entfernt_zusammengefuehrte_lektionen(tmp_path):
         {"key": "l2", "art": "lesson", "titel": "Lektion B"},
     ]
     assert not [b for b in r["befunde"] if b["code"] == "zusammengefuehrte_lektionen_unbekannt"]
+
+
+def test_erste_freigabe_entfernt_auch_nicht_gelistete_zusammengefuehrte_lektion(tmp_path):
+    entwurf = _draft()
+    entwurf["chapters"][0]["lesson_ids"] = ["l1"]  # l2 belongs to it by its chapter_id only
+    store, fake, factory = _setup(tmp_path, entwurf)
+    _uebernehmen(store, fake, factory, katalog=None)
+    r = _vorbereiten(store, _entwurf(fake))
+    assert r["vergleich"]["zusammengefuehrt"] == [{"key": "l2", "art": "lesson", "titel": "Lektion B"}]
+
+
+def test_nicht_mit_uebernommene_lektion_bleibt_online(tmp_path):
+    # Taken over before unlisted lessons came along: their text is nowhere in the Werkstatt.
+    entwurf = _draft()
+    lektion_b = entwurf["lessons"].pop(1)
+    entwurf["chapters"][0]["lesson_ids"] = ["l1"]
+    store, fake, factory = _setup(tmp_path, entwurf)
+    _uebernehmen(store, fake, factory, katalog=None)
+    entwurf["lessons"].insert(1, lektion_b)
+    r = _vorbereiten(store, _entwurf(fake))
+    assert r["vergleich"]["zusammengefuehrt"] == []
 
 
 def test_unlesbarer_entwurf_meldet_zusammengefuehrte_lektionen_unbekannt(tmp_path):
@@ -262,14 +286,14 @@ def test_zusammengefuehrte_lektionen_werden_nur_bei_der_ersten_freigabe_entfernt
     gw = FakeGateway()
     erste = _vorbereiten(store, _entwurf(fake))
     asyncio.run(freigabe_ausfuehren(
-        store, gw, erste["freigabe_id"], approval_ref="k1", learnhouse_revision=4
+        store, gw, erste["freigabe_id"], approval_ref="k1", learnhouse_revision=4, quellen=QUELLEN
     ))
     assert gw.aufrufe[0]["entfernen"] == ["l2"]
     _neue_fassung(store, t1, {"prompt": "Eine neue Frage?"})
     zweite = _vorbereiten(store, _entwurf(fake), revision=5)
     assert zweite["vergleich"]["zusammengefuehrt"] == []
     asyncio.run(freigabe_ausfuehren(
-        store, gw, zweite["freigabe_id"], approval_ref="k2", learnhouse_revision=5
+        store, gw, zweite["freigabe_id"], approval_ref="k2", learnhouse_revision=5, quellen=QUELLEN
     ))
     assert gw.aufrufe[1]["entfernen"] == []
 
@@ -322,7 +346,7 @@ def test_geloeschte_uebernommene_aufgabe_geht_mit_herkunft_offline(tmp_path):
     assert {o["key"] for o in r["vergleich"]["offline"]} == {"a1", "l1"}
     gw = FakeGateway()
     asyncio.run(freigabe_ausfuehren(
-        store, gw, r["freigabe_id"], approval_ref="k1", learnhouse_revision=4
+        store, gw, r["freigabe_id"], approval_ref="k1", learnhouse_revision=4, quellen=QUELLEN
     ))
     assert {"a1", "l1"} <= set(gw.aufrufe[0]["entfernen"])
 

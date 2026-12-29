@@ -107,7 +107,7 @@ test("nach409: offene Aufgabe -> weiter, sonst zeigen", () => {
   assert.equal(nach409(undefined), "zeigen");
 });
 
-import { bildAus, fensterAus, prozent, sperrHinweis, SPERR_HINWEIS } from "./aufgabe.js";
+import { bildAus, fensterAus, prozent, sperrHinweis, SPERR_HINWEIS, zusaetzeHinweis } from "./aufgabe.js";
 
 test("bildAus: nur Bilder der eigenen Medienroute mit Groesse", () => {
   assert.deepEqual(bildAus({ image: "/lernen/api/medien/graph-a.webp", width: 4, height: 3 }),
@@ -118,6 +118,22 @@ test("bildAus: nur Bilder der eigenen Medienroute mit Groesse", () => {
   assert.equal(bildAus({ image: "/lernen/api/medien/x.png", width: 0, height: 3 }), null);
   assert.equal(bildAus({ image: "/lernen/api/medien/x.png" }), null);
   assert.equal(bildAus(null), null);
+});
+
+test("bildAus, fensterAus: die Ansicht der Werkstatt nennt ihre eigene Medienroute", () => {
+  const p = { image: "/lernsequenz-medien/term-1.png", width: 200, height: 100, rect: { x: 1, y: 2, w: 3, h: 4 } };
+  assert.equal(bildAus(p, "/lernsequenz-medien/").src, p.image);
+  assert.deepEqual(fensterAus(p, "/lernsequenz-medien/").rect, p.rect);
+  assert.equal(fensterAus(p), null);
+  for (const image of ["/lernen/api/medien/x.png", "/lernsequenz-medien/../x.png", "/lernsequenz-medien/a/x.png",
+    "https://evil.example/lernsequenz-medien/x.png", "/lernsequenz-medien/x.svg"]) {
+    assert.equal(bildAus({ ...p, image }, "/lernsequenz-medien/"), null, image);
+  }
+});
+
+test("zusaetzeHinweis: nennt, was der Code dieser Aufgabe höchstens darf", () => {
+  assert.equal(zusaetzeHinweis(["pakete", "daten"]), "Erlaubte Zusätze: Pakete laden (numpy, matplotlib) und Übungsdaten lesen.");
+  assert.equal(zusaetzeHinweis([]), "");
 });
 
 test("fensterAus: Lueckentext im gezeichneten Fenster nur mit Bild und Kasten", () => {
@@ -956,7 +972,8 @@ test("Aufgabenkarte: die Quellenangabe steht bei der Aufgabe, der Link öffnet a
   const { readFileSync } = await import("node:fs");
   const js = readFileSync(new URL("./huelle.js", import.meta.url), "utf8");
   assert.match(js, /bildquelleZeile\(task\),\s+el\("p", \{ class: "hinweistext", text: TEXT\.aufFlaeche \}\)/);
-  assert.ok(js.includes('target: "_blank", rel: "noopener noreferrer"'));
+  const karte = readFileSync(new URL("./karte.js", import.meta.url), "utf8");
+  assert.ok(karte.includes('target: "_blank", rel: "noopener noreferrer"'));
 });
 // ---- Seitenleiste: in „Fläche groß“ eingeklappt (20.11.: sie nahm dem Canvas ein Viertel der Breite) --------
 test("seitenleiste: in „Fläche groß“ zu, außer auf Wunsch oder wenn dort gearbeitet wird", async () => {

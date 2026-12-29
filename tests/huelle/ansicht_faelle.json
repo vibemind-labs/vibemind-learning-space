@@ -1,0 +1,337 @@
+{
+  "single_choice": {
+    "id": "fassung-single_choice",
+    "type": "single_choice",
+    "prompt": "Welches Tier legt Eier?",
+    "options": [
+      {
+        "id": "a",
+        "label": "Hund"
+      },
+      {
+        "id": "b",
+        "label": "Huhn"
+      },
+      {
+        "id": "c",
+        "label": "Katze"
+      }
+    ],
+    "difficulty": 0.5,
+    "representation": "single_choice",
+    "source_refs": [],
+    "presentation": {},
+    "expected_answer": null
+  },
+  "multiple_choice": {
+    "id": "fassung-multiple_choice",
+    "type": "multiple_choice",
+    "prompt": "Welche Zahlen sind gerade?",
+    "options": [
+      {
+        "id": "d",
+        "label": "Fünf"
+      },
+      {
+        "id": "a",
+        "label": "Zwei"
+      },
+      {
+        "id": "c",
+        "label": "Vier"
+      },
+      {
+        "id": "b",
+        "label": "Drei"
+      }
+    ],
+    "difficulty": 0.5,
+    "representation": "multiple_choice",
+    "source_refs": [],
+    "presentation": {},
+    "expected_answer": null
+  },
+  "ordering": {
+    "id": "fassung-ordering",
+    "type": "ordering",
+    "prompt": "Bringen Sie die Schritte beim Teekochen in die richtige Reihenfolge.",
+    "options": [
+      {
+        "id": "s73cdc3",
+        "label": "Fünf Minuten warten"
+      },
+      {
+        "id": "s7bef24",
+        "label": "Beutel herausnehmen"
+      },
+      {
+        "id": "se6951a",
+        "label": "Wasser kochen"
+      },
+      {
+        "id": "sb1b2af",
+        "label": "Tee aufgießen"
+      }
+    ],
+    "difficulty": 0.5,
+    "representation": "ordering",
+    "source_refs": [],
+    "presentation": {},
+    "expected_answer": null
+  },
+  "matching": {
+    "id": "fassung-matching",
+    "type": "matching",
+    "prompt": "Ordnen Sie jedem Tier sein Junges zu.",
+    "options": [],
+    "difficulty": 0.5,
+    "representation": "matching",
+    "source_refs": [],
+    "presentation": {
+      "left": [
+        {
+          "id": "b1",
+          "label": "Pferd"
+        },
+        {
+          "id": "b2",
+          "label": "Kuh"
+        },
+        {
+          "id": "b3",
+          "label": "Schaf"
+        }
+      ],
+      "right": [
+        {
+          "id": "e4cc4b6",
+          "label": "Lamm"
+        },
+        {
+          "id": "e5cb46e",
+          "label": "Fohlen"
+        },
+        {
+          "id": "e896b58",
+          "label": "Kalb"
+        }
+      ]
+    },
+    "expected_answer": null
+  },
+  "matching_graphen": {
+    "id": "fassung-matching_graphen",
+    "type": "matching",
+    "prompt": "Ordnen Sie jedem Graphen den Graphen seiner Ableitung zu.",
+    "options": [],
+    "difficulty": 0.5,
+    "representation": "matching",
+    "source_refs": [],
+    "presentation": {
+      "left": [
+        {
+          "id": "b1",
+          "label": "Graph A",
+          "image": "/lernsequenz-medien/term-f2c6cc42dfbaafb7.png",
+          "width": 480,
+          "height": 360
+        },
+        {
+          "id": "b2",
+          "label": "Graph B",
+          "image": "/lernsequenz-medien/term-bfd017c8de96bbd5.png",
+          "width": 480,
+          "height": 360
+        },
+        {
+          "id": "b3",
+          "label": "Graph C",
+          "image": "/lernsequenz-medien/term-7e2ea4f45552ebd7.png",
+          "width": 480,
+          "height": 360
+        }
+      ],
+      "right": [
+        {
+          "id": "e356066",
+          "image": "/lernsequenz-medien/term-f47a97ccf9bc7cc8.png",
+          "width": 480,
+          "height": 360,
+          "label": "Graph 1"
+        },
+        {
+          "id": "ebc2de1",
+          "image": "/lernsequenz-medien/term-99a5bf4b08ed8dff.png",
+          "width": 480,
+          "height": 360,
+          "label": "Graph 3"
+        },
+        {
+          "id": "ea02eb4",
+          "image": "/lernsequenz-medien/term-5a2bb60e6ff745e6.png",
+          "width": 480,
+          "height": 360,
+          "label": "Graph 2"
+        }
+      ],
+      "math": true
+    },
+    "expected_answer": null
+  },
+  "fill_in_fenster": {
+    "id": "fassung-fill_in_fenster",
+    "type": "fill_in",
+    "prompt": "Ergänzen Sie den Befehl, der den Ordner wechselt.",
+    "options": [],
+    "difficulty": 0.5,
+    "representation": "fill_in",
+    "source_refs": [],
+    "presentation": {
+      "template": "{{befehl}} Dokumente",
+      "shell": "powershell",
+      "image": "/lernsequenz-medien/term-82414b3ca9d7a98a.png",
+      "width": 560,
+      "height": 96,
+      "rect": {
+        "x": 218.0,
+        "y": 54.0,
+        "w": 20.0,
+        "h": 22.0
+      }
+    },
+    "expected_answer": null
+  },
+  "fill_in_ohne_fenster": {
+    "id": "fassung-fill_in_ohne_fenster",
+    "type": "fill_in",
+    "prompt": "Ergänzen Sie den Satz.",
+    "options": [],
+    "difficulty": 0.5,
+    "representation": "fill_in",
+    "source_refs": [],
+    "presentation": {
+      "template": "Eine Woche hat {{anzahl}} Tage.",
+      "shell": null
+    },
+    "expected_answer": null
+  },
+  "fill_in_formel": {
+    "id": "fassung-fill_in_formel",
+    "type": "fill_in",
+    "prompt": "Leiten Sie $f(x) = x^2$ ab.",
+    "options": [],
+    "difficulty": 0.5,
+    "representation": "fill_in",
+    "source_refs": [],
+    "presentation": {
+      "template": "Es gilt $f'(x) = {{ableitung}} + 0$.",
+      "shell": null,
+      "math": true
+    },
+    "expected_answer": null
+  },
+  "zwei_luecken": {
+    "id": "fassung-zwei_luecken",
+    "type": "open",
+    "prompt": "Ergänzen Sie die Angaben zum Kalender.\n\nEin Jahr hat ___ Monate, der erste heißt ___.",
+    "options": [],
+    "difficulty": 0.5,
+    "representation": "open",
+    "source_refs": [],
+    "presentation": {},
+    "expected_answer": null
+  },
+  "numeric": {
+    "id": "fassung-numeric",
+    "type": "numeric",
+    "prompt": "Bestimmen Sie die Nullstelle von $f(x) = 2x - 5$.",
+    "options": [],
+    "difficulty": 0.5,
+    "representation": "numeric",
+    "source_refs": [],
+    "presentation": {
+      "unit": "x =",
+      "math": true
+    },
+    "expected_answer": null
+  },
+  "open_bild": {
+    "id": "fassung-open_bild",
+    "type": "open",
+    "prompt": "Beschreiben Sie, was auf dem Bild zu sehen ist.",
+    "options": [],
+    "difficulty": 0.5,
+    "representation": "open",
+    "source_refs": [],
+    "presentation": {
+      "image": "/lernsequenz-medien/bild-0123456789abcdef.png",
+      "width": 1000,
+      "height": 750,
+      "bildquelle": {
+        "titel": "Beispielbild",
+        "urheber": "Beispielperson",
+        "lizenz": "CC BY 4.0",
+        "lizenz_url": "https://creativecommons.org/licenses/by/4.0",
+        "quelle_url": "https://commons.wikimedia.org/wiki/File:Beispielbild.png"
+      }
+    },
+    "expected_answer": null
+  },
+  "case_vorlage": {
+    "id": "fassung-case_vorlage",
+    "type": "case",
+    "prompt": "Ordnen Sie die Vorhaben in die Matrix ein.",
+    "options": [],
+    "difficulty": 0.5,
+    "representation": "case",
+    "source_refs": [],
+    "presentation": {
+      "fall": "Eine Bäckerei mit zwölf Beschäftigten will Bestellungen online annehmen.",
+      "vorlage": "matrix",
+      "vorlage_felder": [
+        "Quick Wins",
+        "Große Vorhaben",
+        "Nebenbei",
+        "Lieber nicht"
+      ]
+    },
+    "expected_answer": null
+  },
+  "penecho_canvas": {
+    "id": "fassung-penecho_canvas",
+    "type": "penecho_canvas",
+    "prompt": "Skizzieren Sie $f(x) = x^2$.",
+    "options": [],
+    "difficulty": 0.5,
+    "representation": "penecho_canvas",
+    "source_refs": [],
+    "presentation": {
+      "math": true
+    },
+    "expected_answer": null
+  },
+  "code": {
+    "id": "fassung-code",
+    "type": "code",
+    "prompt": "Lesen Sie eine Zahl ein und geben Sie das Doppelte aus.",
+    "options": [],
+    "difficulty": 0.5,
+    "representation": "code",
+    "source_refs": [],
+    "presentation": {
+      "sprache": "python",
+      "startcode": "zahl = int(input())\n",
+      "erlaubnisse": [
+        "pakete",
+        "daten"
+      ],
+      "ohne_frage": [
+        "pakete"
+      ],
+      "dateien": [
+        "werte.csv"
+      ]
+    },
+    "expected_answer": null
+  }
+}

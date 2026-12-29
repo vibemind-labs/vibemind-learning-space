@@ -689,3 +689,15 @@ async def test_consulting_grobentwurf_nutzt_die_consulting_rolle() -> None:
     )
     assert fake.calls == ["werkstatt_grobentwurf_consulting"]
     assert fake.invocations[0].prompt_version == "werkstatt-grobentwurf-consulting-prompt-v1"
+
+
+@pytest.mark.asyncio
+async def test_nicht_moegliche_pruefung_stoesst_keine_reparatur_an(monkeypatch) -> None:
+    from spaces.learning.services.werkstatt import autor
+
+    befund = {"code": "pruefung_nicht_moeglich", "text": "t"}
+    monkeypatch.setattr(autor, "aufgabe_pruefen", lambda *_a, **_k: [dict(befund)])
+    fake = _Fake(_autor(), _sauber_pruefer())
+    ergebnis = await _ausformulieren(fake)
+    assert fake.calls == ["werkstatt_aufgabe", "werkstatt_pruefer"]
+    assert ergebnis.befunde == [befund]

@@ -7,11 +7,12 @@ silently win.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from datetime import datetime, timezone
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
-from sqlalchemy import func, select, update
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -24,6 +25,13 @@ from spaces.learning.services.werkstatt.models import (
     WerkstattFreigabe,
     WerkstattKurs,
 )
+
+if TYPE_CHECKING:
+    from spaces.learning.services.werkstatt.inhalt import Fach
+    from spaces.learning.services.werkstatt.pruefung import Befund
+
+# Default of `based_on` in `zurueckholen`: the caller did not look at the newest version.
+EGAL: Any = object()
 
 
 class WerkstattKonflikt(Exception):
@@ -131,9 +139,67 @@ class WerkstattStore:
             result["aufgaben"] = [_aufgabe_dict(a, newest.get(a.task_id)) for a in aufgaben]
             return result
 
+    def kursinhalt(self, course_id: str) -> dict[str, Any]:
+        """The whole course in a fixed number of queries: `aufgaben` in course order, deleted ones
+        included, each with all its `fassungen` (oldest first), and `auftraege` (oldest first;
+        `kind`, `task_id`, `state`): every open job plus the latest one per kind and task."""
+        with self._sessions() as session:
+            kurs = session.get(WerkstattKurs, course_id)
+            if kurs is None:
+                raise LookupError("kurs_unbekannt")
+            # Jobs first: a job stores its result before it ends, so one that ends between these
+            # queries still shows as open, never as ended without its result.
+            # Not whole rows: a finished job's result repeats a whole version.
+            alle_auftraege = (
+                select(
+                    WerkstattAuftrag.id, WerkstattAuftrag.kind, WerkstattAuftrag.task_id,
+                    WerkstattAuftrag.state, WerkstattAuftrag.created_at,
+                    func.row_number().over(
+                        partition_by=(WerkstattAuftrag.kind, WerkstattAuftrag.task_id),
+                        order_by=(WerkstattAuftrag.created_at.desc(), WerkstattAuftrag.id.desc()),
+                    ).label("rang"),
+                )
+                .where(WerkstattAuftrag.course_id == course_id)
+                .subquery()
+            )
+            auftraege = session.execute(
+                select(alle_auftraege.c.kind, alle_auftraege.c.task_id, alle_auftraege.c.state)
+                .where(or_(alle_auftraege.c.rang == 1,
+                           alle_auftraege.c.state.in_(("queued", "running"))))
+                .order_by(alle_auftraege.c.created_at, alle_auftraege.c.id)
+            ).mappings().all()
+            aufgaben = session.scalars(
+                select(WerkstattAufgabe)
+                .where(WerkstattAufgabe.course_id == course_id)
+                .order_by(WerkstattAufgabe.position, WerkstattAufgabe.created_at)
+            ).all()
+            fassungen: dict[str, list[dict[str, Any]]] = {a.task_id: [] for a in aufgaben}
+            for f in session.scalars(
+                select(WerkstattFassung)
+                .join(WerkstattAufgabe, WerkstattAufgabe.task_id == WerkstattFassung.task_id)
+                .where(WerkstattAufgabe.course_id == course_id)
+                .order_by(WerkstattFassung.task_id, WerkstattFassung.number)
+            ):
+                if f.task_id in fassungen:  # else: a task created since the query above
+                    fassungen[f.task_id].append(_fassung_dict(f))
+            result = _kurs_dict(kurs)
+            result["aufgaben"] = []
+            for a in aufgaben:
+                alle = fassungen[a.task_id]
+                neueste = alle[-1]["number"] if alle else None
+                result["aufgaben"].append({**_aufgabe_dict(a, neueste), "fassungen": alle})
+            result["auftraege"] = [dict(a) for a in auftraege]
+            return result
+
+    def vorhandene_kurse(self, course_ids: Sequence[str]) -> set[str]:
+        with self._sessions() as session:
+            return set(session.scalars(
+                select(WerkstattKurs.course_id).where(WerkstattKurs.course_id.in_(course_ids))
+            ))
+
     def kurs_aendern(
         self, course_id: str, *, title: str | None = None, default_kind: str | None = None,
-        code_regeln: dict[str, Any] | None = None,
+        code_regeln: dict[str, Any] | None = None, fach: Fach | None = None,
     ) -> dict[str, Any]:
         """`code_regeln` replaces the whole rule list (only what differs from "mit_frage" is kept); it
         reaches learners with the next release, not before."""
@@ -147,6 +213,8 @@ class WerkstattStore:
                 kurs.title = title
             if default_kind is not None:
                 kurs.default_kind = default_kind
+            if fach is not None:
+                kurs.fach = fach
             kurs.updated_at = utc_now()
             session.flush()
             return _kurs_dict(kurs)
@@ -191,7 +259,7 @@ class WerkstattStore:
     def uebernahme_anwenden(
         self, course_id: str, *, title: str, audience: str, default_kind: str,
         outcomes: list[str], source_provenance: list[dict[str, Any]], owner_ref: str,
-        aufgaben: list[dict[str, Any]], author_ref: str,
+        aufgaben: list[dict[str, Any]], author_ref: str, fach: Fach = "terminal",
     ) -> int:
         """Take over a published course in ONE transaction: course, tasks and Fassung 1, or nothing.
 
@@ -203,7 +271,7 @@ class WerkstattStore:
             session.add(WerkstattKurs(
                 course_id=course_id, title=title, audience=audience, default_kind=default_kind,
                 outcomes=list(outcomes), source_provenance=list(source_provenance),
-                owner_ref=owner_ref,
+                owner_ref=owner_ref, fach=fach,
             ))
             session.flush()
             for eintrag in aufgaben:
@@ -214,7 +282,7 @@ class WerkstattStore:
                 )
                 self._schreiben(
                     session, aufgabe["task_id"], content=eintrag["content"], based_on=None,
-                    author_ref=author_ref, reason="Aus veroeffentlichtem Kurs uebernommen",
+                    author_ref=author_ref, reason="Aus veröffentlichtem Kurs übernommen",
                     art="uebernommen", findings=list(eintrag.get("findings", [])),
                 )
             return len(aufgaben)
@@ -332,11 +400,36 @@ class WerkstattStore:
             newest = _newest(session, task_id)
             return _fassung_dict(newest) if newest else None
 
-    def zurueckholen(self, task_id: str, number: int, *, author_ref: str) -> dict[str, Any]:
+    def zurueckholen(
+        self, task_id: str, number: int | None, *, author_ref: str,
+        findings: list[Befund], based_on: int | None = EGAL,
+    ) -> dict[str, Any] | None:
+        """Version `number` becomes the newest one again; a deleted task comes back with it.
+
+        A mere idea has no version: `number=None` only undoes its deletion and returns None.
+        With `based_on`, a newer version than that one is a conflict. While the task is waiting to
+        be written out or being written: ValueError("wird_gebaut"), as that job builds on the
+        version of now."""
         with self._sessions.begin() as session:
             aufgabe = session.get(WerkstattAufgabe, task_id)
             if aufgabe is None:
                 raise LookupError("aufgabe_unbekannt")
+            offen = session.scalars(
+                select(WerkstattAuftrag.id)
+                .where(WerkstattAuftrag.task_id == task_id, WerkstattAuftrag.kind == "ausformulieren",
+                       WerkstattAuftrag.state.in_(("queued", "running")))
+                .limit(1)
+            ).first()
+            if offen is not None:
+                raise ValueError("wird_gebaut")
+            newest = _newest(session, task_id)
+            if number is None:
+                if newest is not None:
+                    raise ValueError("nummer_fehlt")
+                if based_on is not EGAL and based_on is not None:
+                    raise WerkstattKonflikt({})
+                aufgabe.deleted = False
+                return None
             alt = session.scalars(
                 select(WerkstattFassung).where(
                     WerkstattFassung.task_id == task_id, WerkstattFassung.number == number
@@ -344,13 +437,13 @@ class WerkstattStore:
             ).first()
             if alt is None:
                 raise LookupError("fassung_unbekannt")
-            newest = _newest(session, task_id)
             assert newest is not None  # `alt` exists, so there is at least one version
             aufgabe.deleted = False
             return self._schreiben(
-                session, task_id, content=alt.content, based_on=newest.number,
+                session, task_id, content=alt.content,
+                based_on=newest.number if based_on is EGAL else based_on,
                 author_ref=author_ref, reason=f"Fassung {number} zurückgeholt",
-                art="zurueckgeholt", findings=[],
+                art="zurueckgeholt", findings=findings,
             )
 
     def aufgabe_loeschen(self, task_id: str, *, author_ref: str) -> None:

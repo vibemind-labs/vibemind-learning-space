@@ -20,6 +20,8 @@ from spaces.learning.services.werkstatt.uebernahme import (
     NichtVeroeffentlicht,
     SchonUebernommen,
     kurs_uebernehmen,
+    uebernahme_vorschau,
+    uebernehmbare_kurse,
 )
 
 COURSE = "11111111-1111-4111-8111-111111111111"
@@ -103,9 +105,9 @@ def _setup(tmp_path: Path, draft: dict[str, Any] | None = None, publiziert: bool
     return WerkstattStore(factory), fake, factory
 
 
-def _uebernehmen(store, fake, factory, katalog=lambda _cid, _ids: ()):
+def _uebernehmen(store, fake, factory, katalog=lambda _cid, _ids: (), **over):
     return kurs_uebernehmen(
-        store, fake, factory, COURSE, author_ref="kursleitung-a", quellen_laden=katalog
+        store, fake, factory, COURSE, author_ref="kursleitung-a", quellen_laden=katalog, **over
     )
 
 
@@ -310,3 +312,172 @@ def test_lektion_herkunft_an_der_tragenden_aufgabe(tmp_path):
     aufgaben = store.kurs(COURSE)["aufgaben"]
     # chapter 1 joins l1 + l2: the FIRST lesson id is remembered, only on the carrying task
     assert [a["lektion_herkunft_key"] for a in aufgaben] == ["l1", None, "l3"]
+
+
+# preview and subject
+
+
+def _gemischt() -> dict[str, Any]:
+    """Chapter 1 loses one task and names a missing one; chapter 2 comes along not at all."""
+    entwurf = _draft(code=True)
+    entwurf["activities"][0]["options"] = [{"option_id": "a", "text": "A"}]  # quiz needs >= 2
+    entwurf["chapters"][0]["activity_ids"].append("gibt-es-nicht")
+    entwurf["activities"][3]["type"] = "penecho_canvas"
+    return entwurf
+
+
+def test_vorschau_nennt_genau_was_uebernommen_wird(tmp_path):
+    store, fake, factory = _setup(tmp_path, _gemischt())
+    vorschau = uebernahme_vorschau(store, fake, factory, COURSE)
+
+    def text(aid: str) -> str:
+        return (f"Frage {aid}: " + "x" * 200)[:120]
+
+    assert vorschau == {
+        "titel": "Beispielkurs",
+        "mit": [{"activity_id": "a2", "kapitel": "Kapitel Eins", "art": "open", "text": text("a2")}],
+        "ohne": [
+            {"activity_id": "a1", "kapitel": "Kapitel Eins", "art": "quiz", "text": text("a1"),
+             "grund": "inhalt_ungueltig"},
+            {"activity_id": "gibt-es-nicht", "kapitel": "Kapitel Eins", "art": None, "text": None,
+             "grund": "aktivitaet_fehlt"},
+            {"activity_id": "a3", "kapitel": "Kapitel Zwei", "art": "code", "text": text("a3"),
+             "grund": "typ_nicht_uebernehmbar"},
+            {"activity_id": "a4", "kapitel": "Kapitel Zwei", "art": "sketch", "text": text("a4"),
+             "grund": "typ_nicht_uebernehmbar"},
+        ],
+        "lektionen_ohne": [{"lesson_id": "l3", "titel": "Lektion C"}],
+    }
+    ergebnis = _uebernehmen(store, fake, factory)
+    aufgaben = store.kurs(COURSE)["aufgaben"]
+    assert [m["activity_id"] for m in vorschau["mit"]] == [a["herkunft_key"] for a in aufgaben]
+    assert [m["text"] for m in vorschau["mit"]] == [a["summary"] for a in aufgaben]
+    assert [(o["activity_id"], o["grund"]) for o in vorschau["ohne"]] == [
+        (d["activity_id"], d["grund"].partition(":")[0]) for d in ergebnis["uebersprungen_details"]]
+    assert [e["lesson_id"] for e in vorschau["lektionen_ohne"]] == [
+        e["lesson_id"] for e in ergebnis["lektionen_verloren"]]
+
+
+def _ungelistet() -> dict[str, Any]:
+    """Chapter 1 names neither a2 nor l2; both belong to it only by their `chapter_id`."""
+    entwurf = _draft()
+    entwurf["chapters"][0]["activity_ids"] = ["a1"]
+    entwurf["chapters"][0]["lesson_ids"] = ["l1"]
+    return entwurf
+
+
+def test_nicht_gelistetes_kommt_am_ende_seines_kapitels_mit(tmp_path):
+    entwurf = _ungelistet()
+    entwurf["activities"].insert(0, _activity("a0", "ch1", "case", []))
+    store, fake, factory = _setup(tmp_path, entwurf)
+    vorschau = uebernahme_vorschau(store, fake, factory, COURSE)
+    # listed ones first, then the others in the order of the draft
+    assert [(m["activity_id"], m["kapitel"]) for m in vorschau["mit"]] == [
+        ("a1", "Kapitel Eins"), ("a0", "Kapitel Eins"), ("a2", "Kapitel Eins"), ("a3", "Kapitel Zwei")]
+    assert vorschau["ohne"] == [] and vorschau["lektionen_ohne"] == []
+    ergebnis = _uebernehmen(store, fake, factory)
+    assert (ergebnis["aufgaben"], ergebnis["kapitel"], ergebnis["uebersprungen"]) == (4, 2, 0)
+    aufgaben = store.kurs(COURSE)["aufgaben"]
+    assert [a["herkunft_key"] for a in aufgaben] == ["a1", "a0", "a2", "a3"]
+    assert [a["lektion_herkunft_key"] for a in aufgaben] == ["l1", None, None, "l3"]
+    lektion = store.neueste(aufgaben[0]["task_id"])["content"]["lektion"]
+    assert lektion["title"] == "Lektion A / Lektion B" and lektion["body"].endswith("## Lektion B\n\nText B")
+
+
+def test_unbekanntes_kapitel_wird_gemeldet(tmp_path):
+    entwurf = _ungelistet()
+    entwurf["activities"][1]["chapter_id"] = entwurf["lessons"][1]["chapter_id"] = "weg"
+    store, fake, factory = _setup(tmp_path, entwurf)
+    vorschau = uebernahme_vorschau(store, fake, factory, COURSE)
+    assert vorschau["ohne"] == [{
+        "activity_id": "a2", "kapitel": None, "art": "open", "text": ("Frage a2: " + "x" * 200)[:120],
+        "grund": "ohne_kapitel"}]
+    assert vorschau["lektionen_ohne"] == [{"lesson_id": "l2", "titel": "Lektion B"}]
+    ergebnis = _uebernehmen(store, fake, factory)
+    assert ergebnis["uebersprungen_details"] == [{"activity_id": "a2", "grund": "ohne_kapitel"}]
+    assert ergebnis["lektionen_verloren"] == [{"lesson_id": "l2", "grund": "ohne_kapitel"}]
+    assert ergebnis["aufgaben"] == 2
+
+
+def test_jede_aktivitaet_steht_genau_einmal(tmp_path):
+    entwurf = _gemischt()
+    entwurf["activities"].append(_activity("a5", "ch2", "open", []))  # not listed
+    entwurf["activities"].append(_activity("a6", "weg", "code", []))  # no such chapter
+    entwurf["chapters"][1]["activity_ids"] += ["a2", "a3"]  # a second time, once in another chapter
+    entwurf["chapters"][1]["lesson_ids"].append("l1")
+    store, fake, factory = _setup(tmp_path, entwurf)
+    vorschau = uebernahme_vorschau(store, fake, factory, COURSE)
+    genannt = [z["activity_id"] for z in vorschau["mit"] + vorschau["ohne"]]
+    assert sorted(genannt) == ["a1", "a2", "a3", "a4", "a5", "a6", "gibt-es-nicht"]
+    assert [(m["activity_id"], m["kapitel"]) for m in vorschau["mit"]] == [
+        ("a2", "Kapitel Eins"), ("a5", "Kapitel Zwei")]
+    ergebnis = _uebernehmen(store, fake, factory)
+    aufgaben = store.kurs(COURSE)["aufgaben"]
+    assert [a["herkunft_key"] for a in aufgaben] == ["a2", "a5"]
+    assert [a["lektion_herkunft_key"] for a in aufgaben] == ["l1", "l3"]
+    assert store.neueste(aufgaben[1]["task_id"])["content"]["lektion"]["body"] == "Text C"
+    assert [(o["activity_id"], o["grund"]) for o in vorschau["ohne"]] == [
+        (d["activity_id"], d["grund"].partition(":")[0]) for d in ergebnis["uebersprungen_details"]]
+
+
+def test_vorschau_schreibt_nichts(tmp_path):
+    store, fake, factory = _setup(tmp_path)
+    vorher = (tmp_path / "u.db").read_bytes()
+    uebernahme_vorschau(store, fake, factory, COURSE)
+    assert (tmp_path / "u.db").read_bytes() == vorher
+    with pytest.raises(LookupError, match="kurs_unbekannt"):
+        store.kurs(COURSE)
+
+
+def test_schon_uebernommen_und_nicht_veroeffentlicht(tmp_path):
+    store, fake, factory = _setup(tmp_path, publiziert=False)
+    with pytest.raises(NichtVeroeffentlicht):
+        uebernahme_vorschau(store, fake, factory, COURSE)
+    (tmp_path / "b").mkdir()
+    store, fake, factory = _setup(tmp_path / "b")
+
+    class Kaputt:
+        def read_stage_output(self, *a: Any, **k: Any) -> dict[str, Any]:
+            raise ValueError("factory stage output failed integrity verification")
+
+    with pytest.raises(EntwurfNichtLesbar):
+        uebernahme_vorschau(store, Kaputt(), factory, COURSE)
+    _uebernehmen(store, fake, factory)
+    with pytest.raises(SchonUebernommen):
+        uebernahme_vorschau(store, fake, factory, COURSE)
+
+
+def _fachfrage() -> dict[str, Any]:
+    """A fenced block without a shell is a finding in a terminal course only, a broken formula
+    in a mathe course only."""
+    entwurf = _draft()
+    entwurf["activities"][0]["prompt"] = "Was gibt das aus?\n```\nprint(1)\n```"
+    entwurf["activities"][1]["prompt"] = "Berechnen Sie $x^2."
+    return entwurf
+
+
+def _codes(store: WerkstattStore) -> list[list[str]]:
+    return [[f["code"] for f in store.neueste(a["task_id"])["findings"]]
+            for a in store.kurs(COURSE)["aufgaben"]]
+
+
+def test_fach_wird_gespeichert_und_geprueft(tmp_path):
+    store, fake, factory = _setup(tmp_path, _fachfrage())
+    ergebnis = _uebernehmen(store, fake, factory, fach="mathe")
+    assert ergebnis["aufgaben"] == 3 and "pruefung_uebersprungen" not in ergebnis
+    assert store.kurs(COURSE)["fach"] == "mathe"
+    assert _codes(store) == [[], ["formel_ungueltig"], []]
+
+
+def test_ohne_fach_wie_bisher(tmp_path):
+    store, fake, factory = _setup(tmp_path, _fachfrage())
+    _uebernehmen(store, fake, factory)
+    assert store.kurs(COURSE)["fach"] == "terminal"
+    assert _codes(store) == [["codeblock_ohne_shell"], [], []]
+
+
+def test_uebernehmbare_kurse(tmp_path):
+    _, _, factory = _setup(tmp_path)
+    andere = "44444444-4444-4444-8444-444444444444"
+    assert uebernehmbare_kurse(factory, [COURSE, andere]) == {COURSE}
+    assert uebernehmbare_kurse(factory, [andere]) == uebernehmbare_kurse(factory, []) == set()

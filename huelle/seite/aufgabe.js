@@ -42,7 +42,8 @@ export function antwortAus(task, eingabe) {
 }
 
 // ---- Klartext (Spiegel von services/werkstatt/formeltext.klartext) -----------------------
-const DOLLAR = /\$\$([\s\S]+?)\$\$|(?<!\\)\$([^$]+?)(?<!\\)\$/g;
+/** Eine Formel im Text: `$$…$$` oder `$…$`. */
+export const DOLLAR = /\$\$([\s\S]+?)\$\$|(?<!\\)\$([^$]+?)(?<!\\)\$/g;
 const FRAC = /\\[dt]?frac\s*\{([^{}]*)\}\s*\{([^{}]*)\}/;
 const SYMBOLE = {
   to: "→", rightarrow: "→", infty: "∞", le: "≤", leq: "≤", ge: "≥", geq: "≥",
@@ -195,15 +196,17 @@ export function sperrHinweis(turn) {
   return turn && turn.state === "active" && turn.task && turn.mode !== "training" ? SPERR_HINWEIS : null;
 }
 
-// ---- Bilder (wie practiceModel.ts im Fork, Quelle ist die eigene Medienroute der Bruecke) -------
-const MEDIEN = /^\/lernen\/api\/medien\/[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.(png|jpg|webp)$/;
+// ---- Bilder (wie practiceModel.ts im Fork, Quelle ist die eigene Medienroute der Seite) -------
+const MEDIEN_ROUTE = "/lernen/api/medien/"; // die der Bruecke; die Ansicht der Werkstatt nennt ihre eigene
+const MEDIEN_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.(png|jpg|webp)$/;
 const positiv = (n) => typeof n === "number" && Number.isFinite(n) && n > 0;
 
 /** Ein Bild der Aufgabe `{src, width, height}`, nur von der Medienroute und mit Groesse; sonst null. */
-export function bildAus(wert) {
+export function bildAus(wert, route = MEDIEN_ROUTE) {
   if (!wert || typeof wert !== "object") return null;
   const { image, width, height } = wert;
-  if (typeof image !== "string" || !MEDIEN.test(image) || !positiv(width) || !positiv(height)) return null;
+  if (typeof image !== "string" || !image.startsWith(route) || !MEDIEN_NAME.test(image.slice(route.length))) return null;
+  if (!positiv(width) || !positiv(height)) return null;
   return { src: image, width, height };
 }
 
@@ -215,8 +218,8 @@ function kasten(wert) {
 }
 
 /** Das gezeichnete Fenster eines Lueckentexts: Bild, Eingabekasten und gespiegelte Kaesten; sonst null. */
-export function fensterAus(presentation) {
-  const bild = bildAus(presentation);
+export function fensterAus(presentation, route = MEDIEN_ROUTE) {
+  const bild = bildAus(presentation, route);
   const rect = kasten(presentation?.rect);
   if (!bild || !rect) return null;
   const more = Array.isArray(presentation.more) ? presentation.more.map(kasten).filter(Boolean) : [];
@@ -819,6 +822,11 @@ function aufzaehlung(erlaubnisse) {
 /** „In diesem Kurs darf Ihr Code ohne Rückfrage: Pakete laden (numpy, matplotlib).“; leer, wenn nichts gilt. */
 export function ohneFrageHinweis(ohneFrage) {
   return ohneFrage.length > 0 ? `In diesem Kurs darf Ihr Code ohne Rückfrage: ${aufzaehlung(ohneFrage)}.` : "";
+}
+
+/** „Erlaubte Zusätze: Pakete laden (numpy, matplotlib).“ zur Obergrenze der Aufgabe; leer, wenn sie nichts zulässt. */
+export function zusaetzeHinweis(erlaubnisse) {
+  return erlaubnisse.length > 0 ? `Erlaubte Zusätze: ${aufzaehlung(erlaubnisse)}.` : "";
 }
 
 /**

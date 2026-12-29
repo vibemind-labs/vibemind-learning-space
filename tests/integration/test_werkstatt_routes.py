@@ -282,6 +282,27 @@ def test_patch_ungueltiger_inhalt_ist_422(env: Env) -> None:
     assert env.client.get(f"/api/v1/werkstatt/aufgaben/{task_id}/fassungen", headers=env.h()).json()["fassungen"][-1]["number"] == 1
 
 
+def test_befehl_ohne_antwort_ist_ungueltig_und_laesst_sich_berichtigen(env: Env) -> None:
+    env.kurs()
+    task_id = env.aufgabe()
+    leer = {
+        "kind": "cloze", "prompt": "Ergaenzen Sie den Befehl.", "concept_ids": ["k1"], "shell": "powershell",
+        "template": "{{b1}} Dokumente", "blanks": [{"blank_id": "b1", "accepted": [" "]}],
+    }
+    abgelehnt = env.patch(task_id, None, leer).json()
+    assert abgelehnt["code"] == "inhalt_ungueltig"
+    assert abgelehnt["message"] == "Der Inhalt der Aufgabe ist ungueltig. Eine Lücke hat keine zulässige Antwort."
+    # Stored before the rule: no 500 when looking at it, and it can be corrected.
+    werkstatt_routes._runtime().store.fassung_anlegen(
+        task_id, content=leer, based_on=None, author_ref="kursleitung-a", reason="Alt", art="neu", findings=[],
+    )
+    vorschau = env.client.get(f"/api/v1/werkstatt/aufgaben/{task_id}/vorschau", headers=env.h())
+    assert (vorschau.status_code, vorschau.json()["code"]) == (422, "inhalt_ungueltig")
+    berichtigt = env.patch(task_id, 1, {"blanks": [{"blank_id": "b1", "accepted": ["cd"]}]})
+    assert berichtigt.status_code == 200, berichtigt.text
+    assert berichtigt.json()["art"] == "neu"
+
+
 def test_patch_loest_quellenschluessel_auf_und_prueft(env: Env) -> None:
     env.kurs()
     task_id = env.aufgabe()
@@ -759,6 +780,7 @@ def test_freigabe_vorbereiten_liefert_vergleich(env: Env, learnhouse: _FakeLearn
     assert eintrag["id"] == body["freigabe_id"] and eintrag["zustand"] == "angefordert"
     assert eintrag["learnhouse_revision_vorher"] == 4 and eintrag["blockiert"] is False
     assert "manifest" not in eintrag
+    assert eintrag["vergleich"] == body["vergleich"] and "fach" not in body["vergleich"]
 
 
 def test_freigabe_vorbereiten_rechte_und_unbekannter_kurs(env: Env, learnhouse: _FakeLearnHouse) -> None:
@@ -826,6 +848,17 @@ def test_freigeben_bei_bewegter_learnhouse_revision_ist_409(env: Env, learnhouse
     learnhouse.revision = 9  # someone changed the course in LearnHouse meanwhile
     response = _freigeben(env, freigabe_id, roles="learning.publisher")
     assert response.status_code == 409 and response.json()["code"] == "learnhouse_stand_veraltet"
+    assert learnhouse.geschrieben == []
+
+
+def test_freigeben_nach_fachwechsel_ist_409(env: Env, learnhouse: _FakeLearnHouse) -> None:
+    env.kurs()
+    _freigebbare_aufgabe(env)
+    freigabe_id = _vorbereiten(env).json()["freigabe_id"]
+    werkstatt_routes._runtime().store.kurs_aendern(env.course_id, fach="consulting")
+    response = _freigeben(env, freigabe_id, roles="learning.publisher")
+    assert response.status_code == 409 and response.json()["code"] == "fach_geaendert"
+    assert "neu vorbereiten" in response.json()["message"]
     assert learnhouse.geschrieben == []
 
 
@@ -918,3 +951,160 @@ def test_kurs_aendern_code_regeln(env: Env) -> None:
     for falsch in ({"netz": "ohne_frage"}, {"pakete": "immer"}):
         assert env.client.patch(url, headers=env.h(), json={"code_regeln": falsch}).status_code == 400
     assert env.client.get(url, headers=env.h()).json()["code_regeln"] == {"pakete": "ohne_frage", "daten": "nie"}
+
+# Findings are computed anew when a version is brought back and when a release goes out.
+
+
+def _zurueckholen(env: Env, task_id: str, number: int):
+    return env.client.post(
+        f"/api/v1/werkstatt/aufgaben/{task_id}/zurueckholen", headers=env.h(), json={"number": number},
+    )
+
+
+def test_zurueckholen_prueft_neu(env: Env) -> None:
+    env.kurs()
+    task_id = env.aufgabe()
+    erste = env.patch(task_id, None, quiz(correct_option_ids=["a", "b"]))
+    assert [f["code"] for f in erste.json()["findings"]] == ["quiz_all_but_one"]
+    zweite = env.patch(task_id, 1, {"correct_option_ids": ["a"]})
+    assert zweite.json()["findings"] == []
+    zurueck = _zurueckholen(env, task_id, 1)
+    assert zurueck.status_code == 200, zurueck.text
+    assert zurueck.json()["number"] == 3
+    assert [f["code"] for f in zurueck.json()["findings"]] == ["quiz_all_but_one"]
+    assert _zurueckholen(env, task_id, 2).json()["findings"] == []
+
+
+def test_zurueckholen_waehrend_gebaut_wird_ist_409(env: Env) -> None:
+    env.kurs()
+    task_id = env.aufgabe()
+    env.erste_fassung(task_id)
+    store = werkstatt_routes._runtime().store
+    auftrag = store.auftrag_anlegen(env.course_id, kind="ausformulieren", input={}, task_id=task_id)
+    antwort = _zurueckholen(env, task_id, 1)
+    assert (antwort.status_code, antwort.json()["code"]) == (409, "wird_gebaut")
+    assert "wird gerade gebaut" in antwort.json()["message"]
+    assert len(store.fassungen(task_id)) == 1
+    store.auftrag_fehler(auftrag["id"], "abgebrochen")
+    assert _zurueckholen(env, task_id, 1).status_code == 200
+
+
+def test_zurueckholen_ohne_bereite_quelle_geht_und_schreibt_keinen_quellenstand(env: Env) -> None:
+    env.kurs()
+    task_id = env.aufgabe()
+    lektion = {"title": "Dateien pruefen", "body": TEXT, "concept_ids": ["k1"],
+               "claims": [{"claim_id": "c1", "text": TEXT, "citation_ids": ["S1"]}]}
+    assert env.patch(task_id, None, quiz(citation_ids=["S1"], lektion=lektion)).status_code == 200
+    store = werkstatt_routes._runtime().store
+    vorher = store.kurs(env.course_id)["source_provenance"]
+    with env.harness.session_factory() as session, session.begin():
+        session.get(LearningSourceRevision, (env.harness.ready_source, 1)).status = "failed"
+    zurueck = _zurueckholen(env, task_id, 1)
+    assert zurueck.status_code == 200, zurueck.text
+    assert [f["code"] for f in zurueck.json()["findings"]] == ["quellen_nicht_bereit"]
+    assert store.kurs(env.course_id)["source_provenance"] == vorher
+
+
+def test_testlauf_behaelt_geerbten_pruefer_befund(env: Env) -> None:
+    from spaces.learning.services.werkstatt.inhalt import inhalt_lesen
+
+    env.kurs()
+    task_id = env.aufgabe()
+    store = werkstatt_routes._runtime().store
+    code = inhalt_lesen({
+        "kind": "code", "prompt": "Geben Sie die Summe der Zahlen aus.", "concept_ids": ["k1"],
+        "sprache": "python", "musterloesung": "print(3)", "expected_answer": "Gibt die Summe aus.",
+        "tests": [{"name": "eins", "eingabe": "1 2", "erwartet": "3"}],
+        "rubric": [{"criterion_id": "r1", "description": "Summe stimmt", "points": 2}],
+    }).model_dump(mode="json")
+    pruefer = {"code": "pruefer_unbelegt", "text": "Nicht belegt."}
+
+    def schreiben(content: dict[str, Any], based_on: int | None, findings: list[dict[str, str]]) -> None:
+        store.fassung_anlegen(task_id, content=content, based_on=based_on, author_ref="kursleitung-a",
+                              reason="r", art="neu", findings=findings)
+
+    schreiben(code, None, [pruefer])
+    schreiben({**code, "prompt": "Etwas anderes."}, 1, [])
+    # As versions brought back before the re-check were stored: without any finding.
+    store.zurueckholen(task_id, 1, author_ref="kursleitung-a", findings=[])
+    lauf = {"fingerabdruck": "0" * 64, "bestanden": True, "fehlgeschlagen": []}
+    antwort = env.patch(task_id, 3, {"testlauf": lauf})
+    assert antwort.status_code == 200, antwort.text
+    assert pruefer in antwort.json()["findings"]
+    # A change of content still drops it: the reviewer has not seen that content.
+    danach = env.patch(task_id, 4, {"prompt": "Geben Sie die Summe aller Zahlen aus."})
+    assert pruefer not in danach.json()["findings"]
+
+
+def test_alte_offene_freigabe_wird_nachgerechnet(env: Env, learnhouse: _FakeLearnHouse) -> None:
+    from sqlalchemy import update
+
+    from spaces.learning.services.werkstatt.models import WerkstattFreigabe
+
+    env.kurs()
+    task_id = env.aufgabe()
+    werkstatt_routes._runtime().store.fassung_anlegen(
+        task_id, content=quiz(correct_option_ids=["a", "b"]), based_on=None, author_ref="kursleitung-a",
+        reason="r", art="neu", findings=[],
+    )
+    vorbereitet = _vorbereiten(env).json()
+    assert vorbereitet["blockiert"] is True
+    # As a request prepared before the re-check: no finding on it.
+    with env.harness.session_factory() as session, session.begin():
+        session.execute(update(WerkstattFreigabe).values(befunde=[]))
+    response = _freigeben(env, vorbereitet["freigabe_id"], roles="learning.publisher")
+    assert response.status_code == 422, response.text
+    assert response.json()["code"] == "freigabe_blockiert"
+    assert learnhouse.geschrieben == []
+
+
+def test_freigeben_rechnet_gegen_die_quellen_des_kurses(env: Env, learnhouse: _FakeLearnHouse) -> None:
+    env.kurs()
+    task_id = env.aufgabe()
+    lektion = {"title": "Dateien pruefen", "body": f"{TEXT}\n\n```powershell\n{BEFEHL}\n```\n",
+               "concept_ids": ["k1"], "claims": [{"claim_id": "c1", "text": TEXT, "citation_ids": ["S1"]}]}
+    assert env.patch(task_id, None, quiz(citation_ids=["S1"], lektion=lektion)).json()["findings"] == []
+    vorbereitet = _vorbereiten(env).json()
+    assert vorbereitet["blockiert"] is False, vorbereitet["befunde"]
+    with env.harness.session_factory() as session, session.begin():
+        session.get(LearningSourceRevision, (env.harness.ready_source, 1)).status = "failed"
+    gesperrt = _freigeben(env, vorbereitet["freigabe_id"], roles="learning.publisher")
+    assert gesperrt.status_code == 422 and gesperrt.json()["code"] == "freigabe_blockiert"
+    assert learnhouse.geschrieben == []
+    with env.harness.session_factory() as session, session.begin():
+        session.get(LearningSourceRevision, (env.harness.ready_source, 1)).status = "stored"
+    assert _freigeben(env, vorbereitet["freigabe_id"], roles="learning.publisher").status_code == 200
+
+
+def test_freigeben_ohne_moegliche_pruefung_ist_503_und_geht_spaeter(
+    env: Env, learnhouse: _FakeLearnHouse, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from spaces.learning.services.werkstatt import befunde, pruefung
+    from spaces.learning.services.werkstatt.nachrechnen import NachrechnenFehler
+
+    uhr = [1000.0]
+    monkeypatch.setattr(befunde, "_uhr", lambda: uhr[0])
+    monkeypatch.setattr(pruefung, "nachrechnen", lambda rechnung, **_k: 5.0)
+    env.kurs()
+    task_id = env.aufgabe()
+    zahl = {"kind": "number", "prompt": "Berechnen Sie die Summe von 2 und 3.", "concept_ids": ["k1"],
+            "value": 5.0, "rechnung": "2+3"}
+    assert env.patch(task_id, None, zahl).json()["findings"] == []
+    vorbereitet = _vorbereiten(env).json()
+    assert vorbereitet["blockiert"] is False, vorbereitet["befunde"]
+
+    def zeitlimit(rechnung: str, **_k: Any) -> float:
+        raise NachrechnenFehler("zeitlimit")
+
+    # As after a restart: nothing is remembered from preparing.
+    befunde._GEMERKT.clear()
+    monkeypatch.setattr(pruefung, "nachrechnen", zeitlimit)
+    gescheitert = _freigeben(env, vorbereitet["freigabe_id"], roles="learning.publisher")
+    assert gescheitert.status_code == 503, gescheitert.text
+    assert gescheitert.json()["code"] == "pruefung_nicht_moeglich"
+    assert learnhouse.geschrieben == []
+
+    monkeypatch.setattr(pruefung, "nachrechnen", lambda rechnung, **_k: 5.0)
+    uhr[0] += 31
+    assert _freigeben(env, vorbereitet["freigabe_id"], roles="learning.publisher").status_code == 200
+    assert len(learnhouse.geschrieben) == 1

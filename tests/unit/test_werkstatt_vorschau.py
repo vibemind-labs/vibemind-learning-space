@@ -5,7 +5,7 @@ from typing import Any
 
 import pytest
 
-from spaces.learning.services.werkstatt.vorschau import vorschau
+from spaces.learning.services.werkstatt.vorschau import loesung_text, vorschau
 
 
 def _quiz() -> dict[str, Any]:
@@ -190,3 +190,54 @@ def test_skizze_vorschau_zeigt_aufgabe_und_kriterien() -> None:
     assert ergebnis["text"] == "Skizzieren Sie $f(x)=x^2$."
     assert "Nach oben offene Parabel." in ergebnis["loesung"]
     assert "Scheitel im Ursprung (2)" in ergebnis["loesung"]
+
+
+def _mit_text() -> dict[str, Any]:
+    return {
+        "kind": "matching", "prompt": "Ordnen Sie zu.", "concept_ids": ["k1"],
+        "pairs": [{"left": "Hund", "right": "Welpe"}, {"left": "Kuh", "right": "Kalb"},
+                  {"left": "Schaf", "right": "Lamm"}],
+    }
+
+
+def test_loesung_ohne_etiketten(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # The view shuffles differently from the author text: a letter or number would name the wrong entry.
+    monkeypatch.setenv("LEARNING_ARTIFACT_ROOT", str(tmp_path))
+    assert loesung_text(_quiz()) == "Richtig: Test-Path"
+    assert loesung_text({**_quiz(), "correct_option_ids": ["c", "a"]}) == "Richtig: Get-Date; Get-Help"
+    assert loesung_text(_mit_text()) == "Paare: Hund -> Welpe; Kuh -> Kalb; Schaf -> Lamm"
+    assert loesung_text(_graph_zuordnung()) == (
+        "Paare: x**3 -> 3*x**2; sin(x) -> cos(x); x**2 -> 2*x; Beziehung: rechts ist die Ableitung von links"
+    )
+    # A note of the author at a graph may itself read "Graph A": only the term is named.
+    gemischt = _graph_zuordnung()
+    del gemischt["beziehung"]
+    for paar in gemischt["pairs"]:
+        paar["left"] = "Graph A"
+        del paar["right_graph"]
+    assert loesung_text(gemischt) == "Paare: x**3 -> f'; sin(x) -> g'; x**2 -> h'"
+    assert not list(tmp_path.rglob("*.png"))
+
+
+def test_loesung_der_anderen_arten_wie_in_der_vorschau(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    rubrik = [{"criterion_id": f"r{n}", "description": f"Kriterium {n}", "points": 1} for n in range(1, 4)]
+    basis = {"prompt": "Aufgabe?", "concept_ids": ["k1"]}
+    kriterien = "Kriterien: Kriterium 1 (1); Kriterium 2 (1); Kriterium 3 (1)"
+    faelle: list[tuple[dict[str, Any], str]] = [
+        (_luecke("powershell"), "Akzeptiert: b1: C:/Daten/bericht.txt / bericht.txt"),
+        (_reihenfolge(), "Richtige Reihenfolge: eins > zwei > drei > vier > fuenf > sechs"),
+        ({**basis, "kind": "open", "expected_answer": "Antwort", "rubric": rubrik}, "Erwartete Antwort: Antwort"),
+        ({**basis, "kind": "case", "expected_answer": "Antwort", "rubric": rubrik}, "Erwartete Antwort: Antwort"),
+        ({**basis, "kind": "sketch", "expected_answer": "Skizze", "rubric": rubrik},
+         f"Musterskizze: Skizze\n{kriterien}"),
+        ({**basis, "kind": "number", "value": 1, "tolerance": 0.05, "rechnung": "2-1"},
+         "Lösung: 1 (± 0.05); Rechnung: 2-1"),
+        ({**basis, "kind": "code", "sprache": "python", "musterloesung": "print(1)", "rubric": rubrik,
+          "expected_answer": "Gibt 1 aus.", "tests": [{"name": "Eins", "eingabe": "x", "erwartet": "1"}]},
+         "Musterlösung:\nprint(1)\n\nTestfälle:\n- Eins: Eingabe 'x' -> erwartet '1'\n\n"
+         f"Testlauf: noch nicht gelaufen\n{kriterien}"),
+    ]
+    monkeypatch.setenv("LEARNING_ARTIFACT_ROOT", str(tmp_path))
+    assert [loesung_text(inhalt) for inhalt, _l in faelle] == [erwartet for _i, erwartet in faelle]
+    assert not list(tmp_path.rglob("*.png"))
+    assert [vorschau(inhalt)["loesung"] for inhalt, _l in faelle] == [erwartet for _i, erwartet in faelle]

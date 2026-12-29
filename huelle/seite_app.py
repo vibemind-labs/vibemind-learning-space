@@ -33,6 +33,7 @@ DATEIEN = {
     "huelle.css": ("huelle.css", "text/css; charset=utf-8"),
     "huelle.js": ("huelle.js", "text/javascript; charset=utf-8"),
     "aufgabe.js": ("aufgabe.js", "text/javascript; charset=utf-8"),
+    "karte.js": ("karte.js", "text/javascript; charset=utf-8"),
     "flaeche.js": ("flaeche.js", "text/javascript; charset=utf-8"),
     "liste.js": ("liste.js", "text/javascript; charset=utf-8"),
     "katex/katex.min.css": ("katex/katex.min.css", "text/css; charset=utf-8"),

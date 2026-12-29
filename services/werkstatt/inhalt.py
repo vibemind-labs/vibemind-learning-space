@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 from collections.abc import Mapping
 from typing import Annotated, Any, Literal, Self
 
-from pydantic import BaseModel, Field, TypeAdapter, field_validator, model_validator
+from pydantic import BaseModel, Field, TypeAdapter, ValidationError, field_validator, model_validator
+from pydantic_core import PydanticCustomError
 
 from spaces.learning.services.course_factory.schemas import (
     Citation,
@@ -36,6 +39,7 @@ def fach_aus(kurs: Mapping[str, object] | None) -> Fach:
     return "mathe" if fach == "mathe" else "consulting" if fach == "consulting" else "terminal"
 
 _PLATZHALTER = re.compile(r"\{\{([^{}]+)\}\}")
+LUECKE_OHNE_ANTWORT = "luecke_ohne_antwort"  # error type of `Luecke`, so that it can be told apart
 
 
 class Lektionsabschnitt(_StrictDraft):
@@ -126,6 +130,14 @@ class Luecke(_AufgabeBasis):
             raise ValueError("blank_id muss eindeutig sein")
         if set(_PLATZHALTER.findall(self.template)) != set(ids):
             raise ValueError("Platzhalter im template passen nicht zu blanks")
+        return self
+
+    @model_validator(mode="after")
+    def _befehl_hat_eine_antwort(self) -> Luecke:
+        # The drawn window sizes its box after an answer. Without a shell nothing is drawn: such content
+        # stays readable, and the checks report the empty blank.
+        if self.shell is not None and any(not any(a.strip() for a in b.accepted) for b in self.blanks):
+            raise PydanticCustomError(LUECKE_OHNE_ANTWORT, "Lücke im Befehl ohne zulässige Antwort")
         return self
 
 
@@ -282,6 +294,12 @@ def inhalt_lesen(content: dict[str, Any]) -> AufgabeInhalt:
     return _ADAPTER.validate_python(content)
 
 
+def inhalt_hash(content: dict[str, Any]) -> str:
+    """sha256 over the whole canonical content: equal means the very same task text and solution."""
+    roh = json.dumps(content, sort_keys=True, ensure_ascii=False)
+    return hashlib.sha256(roh.encode("utf-8")).hexdigest()
+
+
 def _graph_teil(angabe: GraphAngabe | None) -> tuple[object, ...]:
     if angabe is None:
         return ()
@@ -336,10 +354,14 @@ def _loesung(inhalt: BaseModel) -> object:
 
 
 def fassungs_art(alt: dict[str, Any] | None, neu: dict[str, Any]) -> Literal["neu", "textkorrektur"]:
-    """'neu' if solution, options, kind or concepts changed (or no predecessor)."""
+    """'neu' if solution, options, kind or concepts changed (or no readable predecessor)."""
     if alt is None:
         return "neu"
-    a, n = inhalt_lesen(alt), inhalt_lesen(neu)
+    n = inhalt_lesen(neu)
+    try:
+        a = inhalt_lesen(alt)
+    except ValidationError:
+        return "neu"
     if a.kind != n.kind or sorted(a.concept_ids) != sorted(n.concept_ids):
         return "neu"
     return "neu" if _loesung(a) != _loesung(n) else "textkorrektur"

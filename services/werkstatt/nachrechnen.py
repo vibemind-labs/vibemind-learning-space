@@ -144,6 +144,18 @@ class NachrechnenFehler(ValueError):
     """The calculation is not allowed, ran out of time or has no finite real number."""
 
 
+# Names of errors the child reports when memory or its installation fails it, not the text.
+_FLUECHTIG = frozenset({
+    "zeitlimit", "prozessstart", "speichergrenze_fehlt", "MemoryError", "OSError", "ImportError",
+    "ModuleNotFoundError",
+})
+
+
+def ist_fluechtig(grund: str) -> bool:
+    """Whether a failure says nothing about the calculation: another try may well succeed."""
+    return grund in _FLUECHTIG or grund.startswith("kind_exit_")
+
+
 def _ist_name(lexem: str) -> bool:
     return lexem[0].isalpha() or lexem[0] == "_"
 
@@ -259,6 +271,8 @@ def im_kind_ausfuehren(
     except subprocess.TimeoutExpired as fehler:
         # subprocess.run has killed the child before raising.
         raise NachrechnenFehler("zeitlimit") from fehler
+    except OSError as fehler:
+        raise NachrechnenFehler("prozessstart") from fehler
     zeilen = lauf.stdout.strip().splitlines()
     try:
         antwort = json.loads(zeilen[-1]) if zeilen else {}

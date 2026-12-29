@@ -135,6 +135,11 @@ class FreigabeStore:
             raise FreigabeAbgelehnt("Diese Freigabe gibt es nicht oder sie ist abgelaufen")
         return anzeige
 
+    def zuruecklegen(self, anzeige: Anzeige) -> None:
+        """Undo `einloesen` for an attempt that certainly wrote nothing; the TTL keeps running."""
+        with self._lock:
+            self._anzeigen[anzeige.geheimnis] = anzeige
+
     def _aufraeumen(self, now: float) -> None:
         self._anzeigen = {
             key: value for key, value in self._anzeigen.items() if now - value.ausgestellt < self._ttl

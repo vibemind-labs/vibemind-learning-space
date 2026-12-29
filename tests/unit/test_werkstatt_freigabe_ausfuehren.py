@@ -10,9 +10,11 @@ from spaces.learning.services.course_factory.learnhouse_gateway import LearnHous
 from spaces.learning.services.werkstatt.freigabe import freigabe_ausfuehren, freigabe_vorbereiten
 from spaces.learning.tests.unit.test_werkstatt_freigabe import (
     COURSE,
+    QUELLEN,
     _aufgabe,
     _neue_fassung,
     _quiz,
+    _raten,
     _store,
     _vorbereiten,
 )
@@ -45,7 +47,7 @@ async def test_freigabe_endet_mit_kursbewertung(tmp_path):
     for store, kapitel in ((_mathe_store(tmp_path), "Ableiten: $f'$"), (_store(tmp_path), "Pfad lesen")):
         _aufgabe(store, _quiz("Frage?"), kapitel=kapitel)
         gw = FakeGateway()
-        await freigabe_ausfuehren(store, gw, _vorbereiten(store)["freigabe_id"], approval_ref="k", learnhouse_revision=1)
+        await freigabe_ausfuehren(store, gw, _vorbereiten(store)["freigabe_id"], approval_ref="k", learnhouse_revision=1, quellen=QUELLEN)
         kap = gw.aufrufe[0]["kapitel"]
         assert kap[-1] == BEWERTUNG
         assert not any("kursbewertung" in str(k) for k in kap[:-1])
@@ -64,7 +66,7 @@ async def test_freigabe_schreibt_manifest_nach_learnhouse(tmp_path):
     _neue_fassung(s, t1, _quiz("Ganz andere Frage?"))
     gw = FakeGateway()
 
-    r = await freigabe_ausfuehren(s, gw, v["freigabe_id"], approval_ref="klick-1", learnhouse_revision=4)
+    r = await freigabe_ausfuehren(s, gw, v["freigabe_id"], approval_ref="klick-1", learnhouse_revision=4, quellen=QUELLEN)
 
     assert r == {"learnhouse_revision": 5, "aktualisiert": 0, "neu": 2, "unveroeffentlicht": 0}
     (aufruf,) = gw.aufrufe
@@ -113,7 +115,7 @@ async def test_mathe_kurs_schickt_formelsatz_fuer_lektionen(tmp_path):
     _aufgabe(s, _quiz("Welchen Wert hat $f(1)$ für $f(x)=x^2$?"))
     gw = FakeGateway()
 
-    await freigabe_ausfuehren(s, gw, _vorbereiten(s)["freigabe_id"], approval_ref="k", learnhouse_revision=1)
+    await freigabe_ausfuehren(s, gw, _vorbereiten(s)["freigabe_id"], approval_ref="k", learnhouse_revision=1, quellen=QUELLEN)
 
     (aufruf,) = gw.aufrufe
     assert aufruf["math"] is True
@@ -141,13 +143,13 @@ async def test_mathe_kapiteltitel_ohne_latex_terminal_unveraendert(tmp_path):
     s = _mathe_store(tmp_path)
     _aufgabe(s, _quiz("Frage?"), kapitel="Ableiten: Regeln, $f'$ und $f''$ nutzen")
     gw = FakeGateway()
-    await freigabe_ausfuehren(s, gw, _vorbereiten(s)["freigabe_id"], approval_ref="k", learnhouse_revision=1)
+    await freigabe_ausfuehren(s, gw, _vorbereiten(s)["freigabe_id"], approval_ref="k", learnhouse_revision=1, quellen=QUELLEN)
     assert gw.aufrufe[0]["kapitel"][0]["titel"] == "Ableiten: Regeln, f' und f'' nutzen"
 
     t = _store(tmp_path)
     _aufgabe(t, _quiz("Frage?"), kapitel="Pfad $env:Path lesen")
     gw2 = FakeGateway()
-    await freigabe_ausfuehren(t, gw2, _vorbereiten(t)["freigabe_id"], approval_ref="k", learnhouse_revision=1)
+    await freigabe_ausfuehren(t, gw2, _vorbereiten(t)["freigabe_id"], approval_ref="k", learnhouse_revision=1, quellen=QUELLEN)
     assert gw2.aufrufe[0]["kapitel"][0]["titel"] == "Pfad $env:Path lesen"
 
 
@@ -156,11 +158,11 @@ async def test_leere_freigabe_schreibt_nichts(tmp_path):
     s = _store(tmp_path)
     _aufgabe(s, _quiz())
     gw = FakeGateway()
-    await freigabe_ausfuehren(s, gw, _vorbereiten(s)["freigabe_id"], approval_ref="k", learnhouse_revision=1)
+    await freigabe_ausfuehren(s, gw, _vorbereiten(s)["freigabe_id"], approval_ref="k", learnhouse_revision=1, quellen=QUELLEN)
     zweite = _vorbereiten(s)
     assert zweite["nichts_zu_veroeffentlichen"] is True
     with pytest.raises(ValueError, match="nichts_zu_veroeffentlichen"):
-        await freigabe_ausfuehren(s, gw, zweite["freigabe_id"], approval_ref="k2", learnhouse_revision=1)
+        await freigabe_ausfuehren(s, gw, zweite["freigabe_id"], approval_ref="k2", learnhouse_revision=1, quellen=QUELLEN)
     assert len(gw.aufrufe) == 1
     assert s.freigabe(zweite["freigabe_id"])["zustand"] == "angefordert"
 
@@ -173,7 +175,7 @@ async def test_veraltete_learnhouse_revision_bricht_ab(tmp_path):
     gw = FakeGateway()
     # Two steps ahead: someone else changed the course (one step ahead may be our own lost write).
     with pytest.raises(ValueError, match="learnhouse_stand_veraltet"):
-        await freigabe_ausfuehren(s, gw, v["freigabe_id"], approval_ref="k", learnhouse_revision=5)
+        await freigabe_ausfuehren(s, gw, v["freigabe_id"], approval_ref="k", learnhouse_revision=5, quellen=QUELLEN)
     assert gw.aufrufe == []
     assert s.freigabe(v["freigabe_id"])["zustand"] == "angefordert"
 
@@ -215,10 +217,10 @@ async def test_wiederaufnahme_nach_verlorener_antwort(tmp_path):
     v = _vorbereiten(s, revision=4)
     lh = _VerloreneAntwort(revision=4)
     with pytest.raises(LearnHouseGatewayError):
-        await freigabe_ausfuehren(s, lh, v["freigabe_id"], approval_ref="k1", learnhouse_revision=4)
+        await freigabe_ausfuehren(s, lh, v["freigabe_id"], approval_ref="k1", learnhouse_revision=4, quellen=QUELLEN)
     assert s.freigabe(v["freigabe_id"])["zustand"] == "angefordert" and lh.revision == 5
     # LearnHouse already stands at vorher + 1: the same write again picks up the stored result.
-    r = await freigabe_ausfuehren(s, lh, v["freigabe_id"], approval_ref="k2", learnhouse_revision=5)
+    r = await freigabe_ausfuehren(s, lh, v["freigabe_id"], approval_ref="k2", learnhouse_revision=5, quellen=QUELLEN)
     assert r["learnhouse_revision"] == 5 and r["aktualisiert"] == 1
     assert [a["expected_revision"] for a in lh.aufrufe] == [4, 4]
     assert {a["freigabe_id"] for a in lh.aufrufe} == {v["freigabe_id"]}
@@ -234,7 +236,7 @@ async def test_fremde_aenderung_um_eins_bleibt_stand_veraltet(tmp_path):
     v = _vorbereiten(s, revision=4)
     lh = _VerloreneAntwort(revision=5)  # someone else moved the course one step
     with pytest.raises(ValueError, match="learnhouse_stand_veraltet"):
-        await freigabe_ausfuehren(s, lh, v["freigabe_id"], approval_ref="k", learnhouse_revision=5)
+        await freigabe_ausfuehren(s, lh, v["freigabe_id"], approval_ref="k", learnhouse_revision=5, quellen=QUELLEN)
     assert s.freigabe(v["freigabe_id"])["zustand"] == "angefordert"
 
 
@@ -244,11 +246,11 @@ async def test_freigabe_schickt_offline_schluessel_als_entfernen(tmp_path):
     t1 = _aufgabe(s, _quiz())
     _aufgabe(s, _quiz("Zweite Frage?"))
     gw = FakeGateway()
-    await freigabe_ausfuehren(s, gw, _vorbereiten(s)["freigabe_id"], approval_ref="k", learnhouse_revision=1)
+    await freigabe_ausfuehren(s, gw, _vorbereiten(s)["freigabe_id"], approval_ref="k", learnhouse_revision=1, quellen=QUELLEN)
     assert gw.aufrufe[0]["entfernen"] == []
     s.aufgabe_loeschen(t1, author_ref="kursleitung-a")
     zweite = _vorbereiten(s, revision=2)
-    await freigabe_ausfuehren(s, gw, zweite["freigabe_id"], approval_ref="k2", learnhouse_revision=2)
+    await freigabe_ausfuehren(s, gw, zweite["freigabe_id"], approval_ref="k2", learnhouse_revision=2, quellen=QUELLEN)
     assert gw.aufrufe[1]["entfernen"] == [f"werkstatt:{t1}:lektion", f"werkstatt:{t1}"]
 
 
@@ -258,7 +260,7 @@ async def test_gateway_fehler_laesst_freigabe_offen(tmp_path):
     _aufgabe(s, _quiz())
     v = _vorbereiten(s)
     with pytest.raises(LearnHouseGatewayError):
-        await freigabe_ausfuehren(s, FakeGateway(fehler=True), v["freigabe_id"], approval_ref="k", learnhouse_revision=1)
+        await freigabe_ausfuehren(s, FakeGateway(fehler=True), v["freigabe_id"], approval_ref="k", learnhouse_revision=1, quellen=QUELLEN)
     offen = s.freigabe(v["freigabe_id"])
     assert offen["zustand"] == "angefordert" and offen["learnhouse_revision"] is None
 
@@ -269,9 +271,9 @@ async def test_freigegeben_ist_endgueltig(tmp_path):
     _aufgabe(s, _quiz())
     v = _vorbereiten(s)
     gw = FakeGateway()
-    await freigabe_ausfuehren(s, gw, v["freigabe_id"], approval_ref="k", learnhouse_revision=1)
+    await freigabe_ausfuehren(s, gw, v["freigabe_id"], approval_ref="k", learnhouse_revision=1, quellen=QUELLEN)
     with pytest.raises(ValueError, match="freigabe_nicht_offen"):
-        await freigabe_ausfuehren(s, gw, v["freigabe_id"], approval_ref="k", learnhouse_revision=2)
+        await freigabe_ausfuehren(s, gw, v["freigabe_id"], approval_ref="k", learnhouse_revision=2, quellen=QUELLEN)
     assert len(gw.aufrufe) == 1
 
 
@@ -283,7 +285,7 @@ async def test_blockierte_freigabe_wird_nicht_geschrieben(tmp_path):
     assert v["blockiert"] is True
     gw = FakeGateway()
     with pytest.raises(ValueError, match="freigabe_blockiert"):
-        await freigabe_ausfuehren(s, gw, v["freigabe_id"], approval_ref="k", learnhouse_revision=1)
+        await freigabe_ausfuehren(s, gw, v["freigabe_id"], approval_ref="k", learnhouse_revision=1, quellen=QUELLEN)
     assert gw.aufrufe == []
 
 
@@ -305,7 +307,7 @@ async def test_learnhouse_revisionskonflikt_wird_stand_veraltet(tmp_path):
     with pytest.raises(ValueError, match="learnhouse_stand_veraltet"):
         await freigabe_ausfuehren(
             s, _KonfliktGateway(409, "revision_conflict"), v["freigabe_id"],
-            approval_ref="k", learnhouse_revision=1,
+            approval_ref="k", learnhouse_revision=1, quellen=QUELLEN,
         )
     assert s.freigabe(v["freigabe_id"])["zustand"] == "angefordert"
 
@@ -318,12 +320,12 @@ async def test_wiederverwendete_freigabe_id_wird_gemeldet(tmp_path):
     with pytest.raises(ValueError, match="freigabe_id_reused"):
         await freigabe_ausfuehren(
             s, _KonfliktGateway(409, "freigabe_id_reused"), v["freigabe_id"],
-            approval_ref="k", learnhouse_revision=1,
+            approval_ref="k", learnhouse_revision=1, quellen=QUELLEN,
         )
     assert s.freigabe(v["freigabe_id"])["zustand"] == "angefordert"
     with pytest.raises(LearnHouseGatewayError):
         await freigabe_ausfuehren(
-            s, _KonfliktGateway(500, None), v["freigabe_id"], approval_ref="k", learnhouse_revision=1
+            s, _KonfliktGateway(500, None), v["freigabe_id"], approval_ref="k", learnhouse_revision=1, quellen=QUELLEN
         )
 
 
@@ -337,7 +339,7 @@ async def test_fehlende_manifest_fassung_wird_gemeldet(tmp_path):
         row = session.get(WerkstattFreigabe, v["freigabe_id"])
         row.manifest = [dict(row.manifest[0], fassung=99)]
     with pytest.raises(ValueError, match="manifest_fassung_fehlt"):
-        await freigabe_ausfuehren(s, FakeGateway(), v["freigabe_id"], approval_ref="k", learnhouse_revision=1)
+        await freigabe_ausfuehren(s, FakeGateway(), v["freigabe_id"], approval_ref="k", learnhouse_revision=1, quellen=QUELLEN)
 
 
 @pytest.mark.asyncio
@@ -345,11 +347,11 @@ async def test_neu_ausliefern_schreibt_unveraenderten_stand(tmp_path):
     s = _store(tmp_path)
     _aufgabe(s, _quiz())
     gw = FakeGateway()
-    await freigabe_ausfuehren(s, gw, _vorbereiten(s)["freigabe_id"], approval_ref="k", learnhouse_revision=1)
+    await freigabe_ausfuehren(s, gw, _vorbereiten(s)["freigabe_id"], approval_ref="k", learnhouse_revision=1, quellen=QUELLEN)
     neu = freigabe_vorbereiten(
-        s, COURSE, autor="kursleitung-a", learnhouse_revision=2, neu_ausliefern=True
+        s, COURSE, autor="kursleitung-a", learnhouse_revision=2, neu_ausliefern=True, quellen=QUELLEN
     )
-    r = await freigabe_ausfuehren(s, gw, neu["freigabe_id"], approval_ref="k2", learnhouse_revision=2)
+    r = await freigabe_ausfuehren(s, gw, neu["freigabe_id"], approval_ref="k2", learnhouse_revision=2, quellen=QUELLEN)
     assert r["learnhouse_revision"] == 3 and len(gw.aufrufe) == 2
     assert gw.aufrufe[1]["kapitel"] and gw.aufrufe[1]["expected_revision"] == 2
     assert s.freigabe(neu["freigabe_id"])["zustand"] == "freigegeben"
@@ -360,9 +362,9 @@ async def test_neu_ausliefern_blockiert_weiter_bei_befund(tmp_path):
     s = _store(tmp_path)
     _aufgabe(s, _quiz())
     gw = FakeGateway()
-    await freigabe_ausfuehren(s, gw, _vorbereiten(s)["freigabe_id"], approval_ref="k", learnhouse_revision=1)
+    await freigabe_ausfuehren(s, gw, _vorbereiten(s)["freigabe_id"], approval_ref="k", learnhouse_revision=1, quellen=QUELLEN)
     neu = freigabe_vorbereiten(
-        s, COURSE, autor="kursleitung-a", learnhouse_revision=2, neu_ausliefern=True
+        s, COURSE, autor="kursleitung-a", learnhouse_revision=2, neu_ausliefern=True, quellen=QUELLEN
     )
     with s._sessions.begin() as session:
         from sqlalchemy import update
@@ -370,7 +372,7 @@ async def test_neu_ausliefern_blockiert_weiter_bei_befund(tmp_path):
         session.execute(update(WerkstattFreigabe).where(WerkstattFreigabe.id == neu["freigabe_id"]).values(
             befunde=[{"code": "x", "task_id": None, "blockierend": True, "text": "t"}]))
     with pytest.raises(ValueError, match="freigabe_blockiert"):
-        await freigabe_ausfuehren(s, gw, neu["freigabe_id"], approval_ref="k2", learnhouse_revision=2)
+        await freigabe_ausfuehren(s, gw, neu["freigabe_id"], approval_ref="k2", learnhouse_revision=2, quellen=QUELLEN)
     assert len(gw.aufrufe) == 1
 
 
@@ -387,3 +389,172 @@ def test_lektionstitel_wird_im_mathe_kurs_zu_klartext() -> None:
     mathe = _kapitel_aus_manifest(store, manifest, mathe=True)[0]["eintraege"][0]["titel"]
     terminal = _kapitel_aus_manifest(store, manifest)[0]["eintraege"][0]["titel"]
     assert mathe == "Die Ableitung f'" and terminal == "Die Ableitung $f'$"
+
+
+def _befundfrei_vorbereitet(s, monkeypatch) -> dict[str, Any]:
+    """An open request prepared before the re-check existed: it carries no finding."""
+    with monkeypatch.context() as m:
+        m.setattr("spaces.learning.services.werkstatt.freigabe.blockierende", lambda befunde: [])
+        v = _vorbereiten(s)
+    assert v["blockiert"] is False
+    return v
+
+
+@pytest.mark.asyncio
+async def test_alte_offene_freigabe_wird_nachgerechnet(tmp_path, monkeypatch):
+    s = _store(tmp_path)
+    t1 = _aufgabe(s, _raten())
+    v = _befundfrei_vorbereitet(s, monkeypatch)
+    # The manifest's version counts, not a newer one without the finding.
+    _neue_fassung(s, t1, _quiz())
+    gw = FakeGateway()
+    with pytest.raises(ValueError, match="freigabe_blockiert"):
+        await freigabe_ausfuehren(
+            s, gw, v["freigabe_id"], approval_ref="k", learnhouse_revision=1, quellen=QUELLEN)
+    assert gw.aufrufe == [] and s.freigabe(v["freigabe_id"])["zustand"] == "angefordert"
+
+
+@pytest.mark.asyncio
+async def test_neuere_fassung_mit_befund_haelt_das_manifest_nicht_auf(tmp_path):
+    s = _store(tmp_path)
+    t1 = _aufgabe(s, _quiz())
+    v = _vorbereiten(s)
+    _neue_fassung(s, t1, _raten())
+    gw = FakeGateway()
+    await freigabe_ausfuehren(
+        s, gw, v["freigabe_id"], approval_ref="k", learnhouse_revision=1, quellen=QUELLEN)
+    assert len(gw.aufrufe) == 1
+
+
+class _FachKatalog:
+    """Notes the fach each projection got; `kaputt` makes the projection fail."""
+
+    def __init__(self, kaputt: bool = False) -> None:
+        self.faecher: list[str] = []
+        self.kaputt = kaputt
+
+    def letzte_revision(self, course_id: str, *, unter: int) -> int | None:
+        return None
+
+    def hat_revision(self, course_id: str, revision: int) -> bool:
+        return False
+
+    def projizieren(self, *_a: Any, fach: str = "terminal", **_k: Any) -> dict[str, Any]:
+        if self.kaputt:
+            raise RuntimeError("datenbank weg")
+        self.faecher.append(fach)
+        return {"items": 1}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("vorher, nachher", [("mathe", "terminal"), ("terminal", "mathe"), ("terminal", "consulting")])
+async def test_fachwechsel_nach_dem_vorbereiten_wird_abgelehnt(tmp_path, vorher, nachher):
+    s = _store(tmp_path)
+    s.kurs_aendern(COURSE, fach=vorher)
+    _aufgabe(s, _quiz())
+    v = _vorbereiten(s)
+    s.kurs_aendern(COURSE, fach=nachher)
+    gw = FakeGateway()
+    with pytest.raises(ValueError, match="fach_geaendert"):
+        await freigabe_ausfuehren(
+            s, gw, v["freigabe_id"], approval_ref="k", learnhouse_revision=1, quellen=QUELLEN)
+    assert gw.aufrufe == [] and s.freigabe(v["freigabe_id"])["zustand"] == "angefordert"
+    # Prepared again, or with the fach back as it was, it goes out.
+    await freigabe_ausfuehren(
+        s, gw, _vorbereiten(s)["freigabe_id"], approval_ref="k", learnhouse_revision=1, quellen=QUELLEN)
+    assert gw.aufrufe[0].get("math", False) is (nachher == "mathe")
+
+
+@pytest.mark.asyncio
+async def test_festgehaltenes_fach_gilt_bis_zum_katalog(tmp_path):
+    # LearnHouse took the release, the answer was lost, then the course got another fach.
+    from spaces.learning.services.werkstatt.freigabe import katalog_nachholen
+
+    s = _store(tmp_path)
+    _aufgabe(s, _quiz("Was zeigt $env:Path an?"))
+    v = _vorbereiten(s, revision=4)
+    lh = _VerloreneAntwort(revision=4)
+    with pytest.raises(LearnHouseGatewayError):
+        await freigabe_ausfuehren(
+            s, lh, v["freigabe_id"], approval_ref="k1", learnhouse_revision=4, quellen=QUELLEN)
+    s.kurs_aendern(COURSE, fach="mathe")
+    # The very same write, or LearnHouse would refuse it as another one with a used id.
+    r = await freigabe_ausfuehren(
+        s, lh, v["freigabe_id"], approval_ref="k2", learnhouse_revision=5, quellen=QUELLEN,
+        katalog=_FachKatalog(kaputt=True))
+    assert r["learnhouse_revision"] == 5 and r["katalog_fehler"] == "RuntimeError"
+    katalog = _FachKatalog()
+    katalog_nachholen(s, katalog, COURSE)
+    assert katalog.faecher == ["terminal"]
+
+
+@pytest.mark.asyncio
+async def test_festgehaltenes_fach_im_mathe_kurs(tmp_path):
+    s = _mathe_store(tmp_path)
+    _aufgabe(s, _quiz())
+    v = _vorbereiten(s)
+    s.kurs_aendern(COURSE, fach="terminal")
+    gw, katalog = FakeGateway(), _FachKatalog()
+    await freigabe_ausfuehren(
+        s, gw, v["freigabe_id"], approval_ref="k", learnhouse_revision=2, quellen=QUELLEN, katalog=katalog)
+    assert gw.aufrufe[0]["math"] is True and katalog.faecher == ["mathe"]
+
+
+@pytest.mark.asyncio
+async def test_alte_freigabe_ohne_fach_nimmt_das_heutige(tmp_path):
+    from spaces.learning.services.werkstatt.models import WerkstattFreigabe
+
+    s = _mathe_store(tmp_path)
+    _aufgabe(s, _quiz("Was gibt das aus?\n```\nprint(1)\n```"))
+    v = _vorbereiten(s)
+    assert v["blockiert"] is False
+    with s._sessions.begin() as session:
+        row = session.get(WerkstattFreigabe, v["freigabe_id"])
+        row.vergleich = {k: w for k, w in row.vergleich.items() if k != "fach"}
+    s.kurs_aendern(COURSE, fach="terminal")
+    gw = FakeGateway()
+    with pytest.raises(ValueError, match="freigabe_blockiert"):
+        await freigabe_ausfuehren(
+            s, gw, v["freigabe_id"], approval_ref="k", learnhouse_revision=1, quellen=QUELLEN)
+    assert gw.aufrufe == []
+
+
+@pytest.mark.asyncio
+async def test_wiederholtes_freigeben_nach_verlorener_antwort_geht(tmp_path, monkeypatch):
+    # LearnHouse already took this release; refusing it now would leave the two apart for good.
+    s = _store(tmp_path)
+    _aufgabe(s, _quiz())
+    v = _vorbereiten(s, revision=4)
+    lh = _VerloreneAntwort(revision=4)
+    with pytest.raises(LearnHouseGatewayError):
+        await freigabe_ausfuehren(
+            s, lh, v["freigabe_id"], approval_ref="k1", learnhouse_revision=4, quellen=QUELLEN)
+
+    def nie(*_a: Any, **_k: Any) -> Any:
+        raise AssertionError("wird nicht nachgerechnet")
+
+    monkeypatch.setattr("spaces.learning.services.werkstatt.freigabe.befunde_je_aufgabe", nie)
+    r = await freigabe_ausfuehren(
+        s, lh, v["freigabe_id"], approval_ref="k2", learnhouse_revision=5, quellen=None)
+    assert r["learnhouse_revision"] == 5
+    assert s.freigabe(v["freigabe_id"])["zustand"] == "freigegeben"
+
+
+@pytest.mark.asyncio
+async def test_nicht_moegliche_pruefung_ist_kein_befund_der_aufgabe(tmp_path, monkeypatch):
+    s = _store(tmp_path)
+    _aufgabe(s, _quiz())
+    _aufgabe(s, _quiz("Zweite Frage?"))
+    v = _vorbereiten(s)
+    gw = FakeGateway()
+    nicht = [{"code": "pruefung_nicht_moeglich", "text": "n"}]
+    andere = [{"code": "quiz_all_but_one", "text": "q"}]
+    for je_aufgabe, code in (({"a": nicht, "b": []}, "pruefung_nicht_moeglich"),
+                             ({"a": nicht, "b": andere}, "freigabe_blockiert")):
+        with monkeypatch.context() as m:
+            m.setattr("spaces.learning.services.werkstatt.freigabe.befunde_je_aufgabe",
+                      lambda *_a, _b=je_aufgabe, **_k: _b)
+            with pytest.raises(ValueError, match=code):
+                await freigabe_ausfuehren(
+                    s, gw, v["freigabe_id"], approval_ref="k", learnhouse_revision=1, quellen=QUELLEN)
+    assert gw.aufrufe == [] and s.freigabe(v["freigabe_id"])["zustand"] == "angefordert"

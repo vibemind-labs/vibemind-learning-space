@@ -93,9 +93,80 @@ def test_zurueckholen_legt_neue_fassung_mit_altem_inhalt_an(tmp_path):
     t = _aufgabe(s)
     f1 = _fassung(s, t["task_id"], None, "eins")
     _fassung(s, t["task_id"], 1, "zwei")
-    neu = s.zurueckholen(t["task_id"], 1, author_ref="kursleitung-a")
+    befund = {"code": "address_mixed", "text": "a"}
+    neu = s.zurueckholen(t["task_id"], 1, author_ref="kursleitung-a", findings=[befund])
     assert neu["number"] == 3 and neu["content"] == f1["content"] and neu["art"] == "zurueckgeholt"
-    assert neu["based_on"] == 2
+    assert neu["based_on"] == 2 and neu["findings"] == [befund]
+
+
+def test_zurueckholen_mit_veralteter_basis(tmp_path):
+    s = _store(tmp_path); _kurs(s)
+    tid = _aufgabe(s)["task_id"]
+    _fassung(s, tid, None, "eins")
+    _fassung(s, tid, 1, "zwei")
+    s.aufgabe_loeschen(tid, author_ref="kursleitung-a")
+    for basis in (1, None):
+        with pytest.raises(WerkstattKonflikt) as err:
+            s.zurueckholen(tid, 1, author_ref="kursleitung-a", findings=[], based_on=basis)
+        assert err.value.neueste["number"] == 2
+    # A refused call changes nothing: no version, and the task stays deleted.
+    assert [f["number"] for f in s.fassungen(tid)] == [1, 2]
+    assert s.aufgaben_alle("c1")[0]["deleted"] is True
+    neu = s.zurueckholen(tid, 1, author_ref="kursleitung-a", findings=[], based_on=2)
+    assert (neu["number"], neu["based_on"]) == (3, 2)
+
+
+def test_geloeschte_idee_kommt_zurueck(tmp_path):
+    s = _store(tmp_path); _kurs(s)
+    tid = _aufgabe(s)["task_id"]
+    s.aufgabe_loeschen(tid, author_ref="kursleitung-a")
+    with pytest.raises(LookupError, match="fassung_unbekannt"):
+        s.zurueckholen(tid, 1, author_ref="kursleitung-a", findings=[])
+    assert s.zurueckholen(tid, None, author_ref="kursleitung-a", findings=[], based_on=None) is None
+    assert s.aufgaben_alle("c1")[0]["deleted"] is False and s.fassungen(tid) == []
+
+
+def test_zurueckholen_ohne_nummer_braucht_eine_idee(tmp_path):
+    s = _store(tmp_path); _kurs(s)
+    tid = _aufgabe(s)["task_id"]
+    _fassung(s, tid, None)
+    s.aufgabe_loeschen(tid, author_ref="kursleitung-a")
+    with pytest.raises(ValueError, match="nummer_fehlt"):
+        s.zurueckholen(tid, None, author_ref="kursleitung-a", findings=[])
+    assert s.aufgaben_alle("c1")[0]["deleted"] is True and len(s.fassungen(tid)) == 1
+    with pytest.raises(LookupError, match="aufgabe_unbekannt"):
+        s.zurueckholen("gibt-es-nicht", None, author_ref="kursleitung-a", findings=[])
+
+
+def test_zurueckholen_waehrend_ausformuliert_wird(tmp_path):
+    s = _store(tmp_path); _kurs(s)
+    tid, idee, andere = (_aufgabe(s)["task_id"] for _ in range(3))
+    for t in (tid, andere):
+        _fassung(s, t, None)
+        _fassung(s, t, 1, "zwei")
+    s.aufgabe_loeschen(idee, author_ref="kursleitung-a")
+    auftraege = [s.auftrag_anlegen("c1", kind="ausformulieren", input={}, task_id=t) for t in (tid, idee)]
+    s.auftrag_anlegen("c1", kind="grobentwurf", input={})
+    assert s.naechster_auftrag()["id"] == auftraege[0]["id"]  # one running, one waiting
+    for t, nummer in ((tid, 1), (idee, None)):
+        with pytest.raises(ValueError, match="wird_gebaut"):
+            s.zurueckholen(t, nummer, author_ref="kursleitung-a", findings=[])
+    assert len(s.fassungen(tid)) == 2
+    assert next(a for a in s.aufgaben_alle("c1") if a["task_id"] == idee)["deleted"] is True
+    assert s.zurueckholen(andere, 1, author_ref="kursleitung-a", findings=[])["number"] == 3
+    s.auftrag_fertig(auftraege[0]["id"], {})
+    assert s.zurueckholen(tid, 1, author_ref="kursleitung-a", findings=[])["number"] == 3
+
+
+def test_uebernahme_nennt_ihren_grund(tmp_path):
+    s = _store(tmp_path)
+    s.uebernahme_anwenden(
+        "c2", title="T", audience="A", default_kind="quiz", outcomes=["x"], source_provenance=[],
+        owner_ref="kursleitung-a", author_ref="kursleitung-a",
+        aufgaben=[{"chapter_title": "K", "summary": "s", "content": _inhalt()}],
+    )
+    (aufgabe,) = s.aufgaben_alle("c2")
+    assert s.neueste(aufgabe["task_id"])["reason"] == "Aus veröffentlichtem Kurs übernommen"
 
 
 def test_geloeschte_aufgabe_ist_schreibgeschuetzt(tmp_path):
@@ -107,7 +178,7 @@ def test_geloeschte_aufgabe_ist_schreibgeschuetzt(tmp_path):
     assert tid not in [a["task_id"] for a in s.kurs("c1")["aufgaben"]]
     with pytest.raises(ValueError, match="aufgabe_geloescht"):
         _fassung(s, tid, 1)
-    s.zurueckholen(tid, 1, author_ref="kursleitung-a")
+    s.zurueckholen(tid, 1, author_ref="kursleitung-a", findings=[])
     assert tid in [a["task_id"] for a in s.kurs("c1")["aufgaben"]]
 
 

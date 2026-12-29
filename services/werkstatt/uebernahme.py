@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from typing import Any
 
 from pydantic import ValidationError
@@ -18,11 +19,12 @@ from spaces.learning.services.course_factory.schemas import (
 )
 from spaces.learning.services.course_factory.state_machine import FactoryState
 from spaces.learning.services.course_factory.verification import SourceSnapshot
-from spaces.learning.services.werkstatt.inhalt import Fach, inhalt_lesen
+from spaces.learning.services.werkstatt.inhalt import AufgabeInhalt, Fach, inhalt_lesen
 from spaces.learning.services.werkstatt.pruefung import aufgabe_pruefen
 from spaces.learning.services.werkstatt.store import WerkstattStore
 
 _UEBERNEHMBAR = {"quiz", "open", "case"}
+_ZEICHEN = 120  # of the task text, as its summary
 
 
 class SchonUebernommen(ValueError):
@@ -37,6 +39,47 @@ class EntwurfNichtLesbar(Exception):
     """The stored draft exists but cannot be read or validated (hash, JSON, path, schema)."""
 
 
+@dataclass(frozen=True)
+class Kapitelinhalt:
+    title: str
+    lesson_ids: list[str]
+    activity_ids: list[str]
+
+
+def kapitel_zuordnen(draft: CourseDraft) -> list[Kapitelinhalt]:
+    """What belongs to each chapter: what it lists, then, in the order of the draft, what only
+    names it as its `chapter_id` (LearnHouse goes by that alone, so it is online there). An id
+    counts once, in the first chapter that lists it."""
+
+    def verteilen(gelistet: list[list[str]], eigene: list[tuple[str, str]]) -> list[list[str]]:
+        irgendwo = {i for ids in gelistet for i in ids}
+        gesehen: set[str] = set()
+        ergebnis = []
+        for ch, ids in zip(draft.chapters, gelistet, strict=True):
+            weitere = [i for i, kap in eigene if kap == ch.chapter_id and i not in irgendwo]
+            hier = [i for i in dict.fromkeys([*ids, *weitere]) if i not in gesehen]
+            gesehen.update(hier)
+            ergebnis.append(hier)
+        return ergebnis
+
+    lektionen = verteilen(
+        [ch.lesson_ids for ch in draft.chapters], [(e.lesson_id, e.chapter_id) for e in draft.lessons]
+    )
+    aktivitaeten = verteilen(
+        [ch.activity_ids for ch in draft.chapters],
+        [(a.activity_id, a.chapter_id) for a in draft.activities],
+    )
+    return [
+        Kapitelinhalt(ch.title, l, a)
+        for ch, l, a in zip(draft.chapters, lektionen, aktivitaeten, strict=True)
+    ]
+
+
+def lektionsabschnitt(lektion: LessonDraft) -> str:
+    """The part a lesson has in the body of several joined ones."""
+    return f"## {lektion.title}\n\n{lektion.body}"
+
+
 def _lektion(lektionen: list[LessonDraft]) -> dict[str, Any]:
     """One section per chapter. Several lessons are joined: titles with ' / ', each body under
     its own '## title' heading, claims appended, concept ids de-duplicated in order."""
@@ -45,7 +88,7 @@ def _lektion(lektionen: list[LessonDraft]) -> dict[str, Any]:
         title, body = e.title, e.body
     else:
         title = " / ".join(e.title for e in lektionen)[:300]
-        body = "\n\n".join(f"## {e.title}\n\n{e.body}" for e in lektionen)
+        body = "\n\n".join(lektionsabschnitt(e) for e in lektionen)
     return {
         "title": title,
         "body": body,
@@ -110,6 +153,128 @@ def _entwurf_laden(
         raise EntwurfNichtLesbar("entwurf_nicht_lesbar") from error
 
 
+@dataclass(frozen=True)
+class _Mit:
+    activity: ActivityDraft
+    kapitel: str
+    inhalt: AufgabeInhalt
+    lektion_id: str | None  # the first lesson of the chapter, on the task that carries it
+
+
+@dataclass(frozen=True)
+class _Ohne:
+    activity_id: str
+    activity: ActivityDraft | None
+    kapitel: str | None
+    grund: str
+    einzelheit: str = ""
+
+
+@dataclass(frozen=True)
+class _Auswahl:
+    mit: list[_Mit]
+    ohne: list[_Ohne]
+    lektionen_ohne: list[tuple[LessonDraft, str]]  # with the reason
+    kapitel: int
+
+
+def _aussortieren(draft: CourseDraft) -> _Auswahl:
+    """What a takeover brings along and what it leaves out, in course order; last, what belongs
+    to no chapter."""
+    aktivitaeten = {a.activity_id: a for a in draft.activities}
+    lektionen = {e.lesson_id: e for e in draft.lessons}
+    mit: list[_Mit] = []
+    ohne: list[_Ohne] = []
+    verloren: list[tuple[LessonDraft, str]] = []
+    kapitel = 0
+    zuordnung = kapitel_zuordnen(draft)
+    for ch in zuordnung:
+        gehoerig = [lektionen[i] for i in ch.lesson_ids if i in lektionen]
+        angelegt = 0
+        for aid in ch.activity_ids:
+            a = aktivitaeten.get(aid)
+            if a is None:
+                ohne.append(_Ohne(aid, None, ch.title, "aktivitaet_fehlt"))
+                continue
+            if a.type not in _UEBERNEHMBAR:
+                ohne.append(_Ohne(aid, a, ch.title, "typ_nicht_uebernehmbar"))
+                continue
+            traegt_lektion = not angelegt and bool(gehoerig)
+            try:
+                inhalt = inhalt_lesen(
+                    _inhalt(a, draft, _lektion(gehoerig) if traegt_lektion else None)
+                )
+            except ValidationError as error:
+                ohne.append(_Ohne(aid, a, ch.title, "inhalt_ungueltig", _kurzer_fehler(error)))
+                continue
+            angelegt += 1
+            mit.append(_Mit(a, ch.title, inhalt, gehoerig[0].lesson_id if traegt_lektion else None))
+        if angelegt:
+            kapitel += 1
+        else:
+            verloren.extend((e, "lektion_ohne_aufgabe") for e in gehoerig)
+    zugeordnet = {i for ch in zuordnung for i in ch.activity_ids}
+    ohne.extend(
+        _Ohne(aid, a, None, "ohne_kapitel")
+        for aid, a in aktivitaeten.items() if aid not in zugeordnet
+    )
+    zugeordnet = {i for ch in zuordnung for i in ch.lesson_ids}
+    verloren.extend((e, "ohne_kapitel") for i, e in lektionen.items() if i not in zugeordnet)
+    return _Auswahl(mit, ohne, verloren, kapitel)
+
+
+def _uebernehmbarer_entwurf(
+    store: WerkstattStore,
+    artifact_store: CourseFactoryArtifactStore,
+    session_factory: sessionmaker[Session],
+    course_id: str,
+) -> CourseDraft:
+    if store.vorhandene_kurse([course_id]):
+        raise SchonUebernommen("schon_uebernommen")
+    return _entwurf_laden(artifact_store, session_factory, course_id)
+
+
+def uebernehmbare_kurse(
+    session_factory: sessionmaker[Session], course_ids: Sequence[str]
+) -> set[str]:
+    """Those with a published draft of the course factory, already taken over or not."""
+    with session_factory() as session:
+        return set(session.scalars(
+            select(CourseFactoryPublication.course_id)
+            .where(CourseFactoryPublication.course_id.in_(course_ids))
+        ))
+
+
+def uebernahme_vorschau(
+    store: WerkstattStore,
+    artifact_store: CourseFactoryArtifactStore,
+    session_factory: sessionmaker[Session],
+    course_id: str,
+) -> dict[str, Any]:
+    """What `kurs_uebernehmen` would bring along, with the same errors; writes nothing."""
+    draft = _uebernehmbarer_entwurf(store, artifact_store, session_factory, course_id)
+    auswahl = _aussortieren(draft)
+
+    def zeile(activity_id: str, a: ActivityDraft | None, kapitel: str | None) -> dict[str, Any]:
+        return {
+            "activity_id": activity_id, "kapitel": kapitel,
+            # The Werkstatt calls the factory's drawing task a sketch.
+            "art": None if a is None else "sketch" if a.type == "penecho_canvas" else a.type,
+            "text": None if a is None else a.prompt[:_ZEICHEN],
+        }
+
+    return {
+        "titel": draft.title,
+        "mit": [zeile(m.activity.activity_id, m.activity, m.kapitel) for m in auswahl.mit],
+        "ohne": [
+            {**zeile(o.activity_id, o.activity, o.kapitel), "grund": o.grund} for o in auswahl.ohne
+        ],
+        "lektionen_ohne": [
+            {"lesson_id": e.lesson_id, "titel": e.title} for e, _ in auswahl.lektionen_ohne
+        ],
+    }
+
+
 def kurs_uebernehmen(
     store: WerkstattStore,
     artifact_store: CourseFactoryArtifactStore,
@@ -118,17 +283,12 @@ def kurs_uebernehmen(
     *,
     author_ref: str,
     quellen_laden: Callable[[str, tuple[str, ...]], tuple[SourceSnapshot, ...]] | None = None,
+    fach: Fach = "terminal",
 ) -> dict[str, Any]:
     """`quellen_laden(course_id, source_ids)` returns the current source snapshots for the
     checks of Fassung 1. Without it, or if it raises (stale or missing sources), the takeover
     still succeeds with the checks skipped and `pruefung_uebersprungen: True` in the result."""
-    try:
-        store.kurs(course_id)
-    except LookupError:
-        pass
-    else:
-        raise SchonUebernommen("schon_uebernommen")
-    draft = _entwurf_laden(artifact_store, session_factory, course_id)
+    draft = _uebernehmbarer_entwurf(store, artifact_store, session_factory, course_id)
 
     snapshots: tuple[SourceSnapshot, ...] | None = None
     if quellen_laden is not None:
@@ -139,69 +299,44 @@ def kurs_uebernehmen(
         except (ValueError, LookupError, OSError):
             snapshots = None
 
-    aktivitaeten = {a.activity_id: a for a in draft.activities}
-    lektionen = {e.lesson_id: e for e in draft.lessons}
-    aufgaben: list[dict[str, Any]] = []
-    details: list[dict[str, str]] = []
-    verloren: list[dict[str, str]] = []
-    kapitel = 0
-    for ch in draft.chapters:
-        erste = True
-        angelegt = 0
-        gehoerig = [lektionen[i] for i in ch.lesson_ids if i in lektionen]
-        for aid in ch.activity_ids:
-            a = aktivitaeten.get(aid)
-            if a is None:
-                details.append({"activity_id": aid, "grund": "aktivitaet_fehlt"})
-                continue
-            if a.type not in _UEBERNEHMBAR:
-                details.append({"activity_id": aid, "grund": "typ_nicht_uebernehmbar"})
-                continue
-            traegt_lektion = erste and bool(gehoerig)
-            inhalt = _inhalt(a, draft, _lektion(gehoerig) if traegt_lektion else None)
-            try:
-                gelesen = inhalt_lesen(inhalt)
-                inhalt = gelesen.model_dump(mode="json")
-            except ValidationError as error:
-                details.append({
-                    "activity_id": aid, "grund": f"inhalt_ungueltig: {_kurzer_fehler(error)}",
-                })
-                continue
-            erste = False
-            angelegt += 1
-            # No course record exists yet at takeover, and a takeover is always a terminal course.
-            fach: Fach = "terminal"
-            befunde = (
-                list(aufgabe_pruefen(gelesen, sources=snapshots, fach=fach))
+    auswahl = _aussortieren(draft)
+    aufgaben = [
+        {
+            "chapter_title": m.kapitel, "summary": m.activity.prompt[:_ZEICHEN],
+            "content": m.inhalt.model_dump(mode="json"),
+            "findings": (
+                list(aufgabe_pruefen(m.inhalt, sources=snapshots, fach=fach))
                 if snapshots is not None else []
-            )
-            aufgaben.append({
-                "chapter_title": ch.title, "summary": a.prompt[:120], "content": inhalt,
-                "findings": befunde,
-                "herkunft_key": aid,
-                "lektion_herkunft_key": gehoerig[0].lesson_id if traegt_lektion else None,
-            })
-        if angelegt:
-            kapitel += 1
-        elif gehoerig:
-            verloren.extend(
-                {"lesson_id": e.lesson_id, "grund": "lektion_ohne_aufgabe"} for e in gehoerig
-            )
+            ),
+            "herkunft_key": m.activity.activity_id,
+            "lektion_herkunft_key": m.lektion_id,
+        }
+        for m in auswahl.mit
+    ]
 
     try:
         store.uebernahme_anwenden(
             course_id, title=draft.title, audience="", default_kind="quiz",
             outcomes=list(draft.outcomes),
             source_provenance=[p.model_dump(mode="json") for p in draft.source_provenance],
-            owner_ref=author_ref, aufgaben=aufgaben, author_ref=author_ref,
+            owner_ref=author_ref, aufgaben=aufgaben, author_ref=author_ref, fach=fach,
         )
     except ValueError as error:
         if str(error) == "schon_uebernommen":  # lost a race with a second takeover
             raise SchonUebernommen("schon_uebernommen") from error
         raise
     ergebnis: dict[str, Any] = {
-        "aufgaben": len(aufgaben), "kapitel": kapitel, "uebersprungen": len(details),
-        "uebersprungen_details": details, "lektionen_verloren": verloren,
+        "aufgaben": len(aufgaben), "kapitel": auswahl.kapitel, "uebersprungen": len(auswahl.ohne),
+        "uebersprungen_details": [
+            {
+                "activity_id": o.activity_id,
+                "grund": f"{o.grund}: {o.einzelheit}" if o.einzelheit else o.grund,
+            }
+            for o in auswahl.ohne
+        ],
+        "lektionen_verloren": [
+            {"lesson_id": e.lesson_id, "grund": grund} for e, grund in auswahl.lektionen_ohne
+        ],
     }
     if snapshots is None:
         ergebnis["pruefung_uebersprungen"] = True

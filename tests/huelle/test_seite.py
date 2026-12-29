@@ -135,12 +135,14 @@ def test_seite_nur_mit_cookie() -> None:
 
 def test_seitendateien_vollstaendig() -> None:
     for name in ("index.html", "huelle.css", "huelle.js", "aufgabe.js", "aufgabe.test.mjs", "flaeche.js",
-                 "flaeche.test.mjs", "liste.js", "liste.test.mjs"):
+                 "flaeche.test.mjs", "liste.js", "liste.test.mjs", "karte.js", "karte.test.mjs"):
         assert (Path(SEITE) / name).is_file()
     # flaecheSpeichern() und die Listenhilfen muessen fuer huelle.js ladbar sein.
     assert DATEIEN["flaeche.js"] == ("flaeche.js", "text/javascript; charset=utf-8")
     assert DATEIEN["liste.js"] == ("liste.js", "text/javascript; charset=utf-8")
     assert 'from "./liste.js"' in (Path(SEITE) / "huelle.js").read_text(encoding="utf-8")
+    assert _hole(seite_app(E), "/lernen/karte.js")[0]["status"] == 200
+    assert 'from "./karte.js"' in (Path(SEITE) / "huelle.js").read_text(encoding="utf-8")
 
 
 def test_listenkopf_ist_verdrahtet() -> None:

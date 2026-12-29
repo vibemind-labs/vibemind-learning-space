@@ -6,6 +6,8 @@ import json
 from typing import Any
 from uuid import NAMESPACE_URL, uuid5
 
+import pytest
+
 from spaces.learning.services.course_factory.verification import ChunkEvidence, SourceSnapshot
 from spaces.learning.services.werkstatt.inhalt import inhalt_lesen
 from spaces.learning.services.werkstatt.pruefung import aufgabe_pruefen, quellen_aufloesen
@@ -574,3 +576,139 @@ def test_testlauf_allein_laesst_die_befunde_des_pruefers_stehen() -> None:
     assert pruefer_befunde_behalten({"testlauf": {}, "prompt": "x"}, vorher, neu) == neu
     assert pruefer_befunde_behalten({"prompt": "x"}, vorher, neu) == neu
     assert pruefer_befunde_behalten({"testlauf": {}}, [], neu) == neu
+
+
+# A check that failed for a passing reason (time limit, child process) is tried once more.
+
+NICHT_MOEGLICH = (
+    "Diese Aufgabe ließ sich gerade nicht nachrechnen. Bitte versuchen Sie es gleich noch einmal. "
+    "Bleibt das so, vereinfachen Sie bitte die Rechnung."
+)
+
+
+class _Rechner:
+    """Stands in for `nachrechnen`: one result or error per call; keeps the time limits asked for."""
+
+    def __init__(self, *ergebnisse: Any) -> None:
+        self.ergebnisse = list(ergebnisse)
+        self.grenzen: list[float | None] = []
+
+    def __call__(self, *_args: Any, timeout_s: float | None = None) -> Any:
+        self.grenzen.append(timeout_s)
+        ergebnis = self.ergebnisse.pop(0)
+        if isinstance(ergebnis, Exception):
+            raise ergebnis
+        return ergebnis
+
+
+def _rechner(monkeypatch: pytest.MonkeyPatch, name: str, *ergebnisse: Any) -> _Rechner:
+    rechner = _Rechner(*ergebnisse)
+    monkeypatch.setattr(f"spaces.learning.services.werkstatt.pruefung.{name}", rechner)
+    return rechner
+
+
+@pytest.mark.parametrize("grund", [
+    "zeitlimit", "kind_exit_1", "kind_exit_-1073741502", "MemoryError", "speichergrenze_fehlt", "prozessstart",
+])
+def test_fluechtiger_fehler_wird_einmal_mit_mehr_zeit_wiederholt(monkeypatch: pytest.MonkeyPatch, grund: str) -> None:
+    from spaces.learning.services.werkstatt.nachrechnen import NachrechnenFehler
+
+    wert = _zahl().value
+    rechner = _rechner(monkeypatch, "nachrechnen", NachrechnenFehler(grund), wert)
+    assert aufgabe_pruefen(_zahl(), sources=SRC, fach="mathe") == []
+    assert rechner.grenzen == [None, 30.0]
+
+
+def test_zweimal_fluechtig_ist_ein_eigener_befund(monkeypatch: pytest.MonkeyPatch) -> None:
+    from spaces.learning.services.werkstatt.nachrechnen import NachrechnenFehler
+
+    rechner = _rechner(
+        monkeypatch, "nachrechnen", NachrechnenFehler("zeitlimit"), NachrechnenFehler("kind_exit_1"))
+    befunde = aufgabe_pruefen(_zahl(), sources=SRC, fach="mathe")
+    assert befunde == [{"code": "pruefung_nicht_moeglich", "text": NICHT_MOEGLICH}]
+    assert len(rechner.grenzen) == 2
+
+
+def test_inhaltlicher_fehler_wird_nicht_wiederholt(monkeypatch: pytest.MonkeyPatch) -> None:
+    from spaces.learning.services.werkstatt.graph import GraphFehler
+    from spaces.learning.services.werkstatt.nachrechnen import NachrechnenFehler
+
+    rechner = _rechner(monkeypatch, "nachrechnen", NachrechnenFehler("nicht_reell"))
+    assert codes(aufgabe_pruefen(_zahl(), sources=SRC, fach="mathe")) == ["zahl_unpruefbar"]
+    zeichner = _rechner(monkeypatch, "graphen_zeichnen", GraphFehler("nicht_sichtbar"))
+    assert codes(aufgabe_pruefen(_graph_zuordnung(), sources=SRC, fach="mathe")) == ["graph_ungueltig"]
+    assert rechner.grenzen == zeichner.grenzen == [None]
+
+
+def test_inhaltlicher_fehler_in_der_wiederholung_gilt(monkeypatch: pytest.MonkeyPatch) -> None:
+    from spaces.learning.services.werkstatt.nachrechnen import NachrechnenFehler
+
+    _rechner(monkeypatch, "nachrechnen", NachrechnenFehler("zeitlimit"), NachrechnenFehler("nicht_endlich"))
+    assert codes(aufgabe_pruefen(_zahl(), sources=SRC, fach="mathe")) == ["zahl_unpruefbar"]
+
+
+def test_graph_wird_mit_mehr_zeit_wiederholt(monkeypatch: pytest.MonkeyPatch) -> None:
+    from spaces.learning.services.werkstatt.graph import GezeichneterGraph, GraphFehler
+
+    bilder = [GezeichneterGraph(bytes([i]), 1, 1) for i in range(6)]
+    zeichner = _rechner(monkeypatch, "graphen_zeichnen", GraphFehler("zeitlimit"), bilder, bilder)
+    paare = _rechner(monkeypatch, "beziehung_pruefen", GraphFehler("zeitlimit"), [True] * 3,
+                     GraphFehler("zeitlimit"), GraphFehler("zeitlimit"))
+    assert aufgabe_pruefen(_graph_zuordnung(), sources=SRC, fach="mathe") == []
+    assert zeichner.grenzen == [None, 60.0] and paare.grenzen == [None, 60.0]
+    assert codes(aufgabe_pruefen(_graph_zuordnung(), sources=SRC, fach="mathe")) == ["pruefung_nicht_moeglich"]
+
+
+def test_kein_prozessstart_ist_ein_befund_kein_absturz(monkeypatch: pytest.MonkeyPatch) -> None:
+    import subprocess
+
+    def kein_start(*_a: Any, **_k: Any) -> Any:
+        raise OSError(1455, "Auslagerungsdatei zu klein")
+
+    monkeypatch.setattr(subprocess, "run", kein_start)
+    assert codes(aufgabe_pruefen(_zahl(), sources=SRC, fach="mathe")) == ["pruefung_nicht_moeglich"]
+    assert codes(aufgabe_pruefen(_graph_zuordnung(), sources=SRC, fach="mathe")) == ["pruefung_nicht_moeglich"]
+
+
+def test_der_grund_wird_geloggt_ohne_aufgabentext(caplog: pytest.LogCaptureFixture, monkeypatch) -> None:
+    from spaces.learning.services.werkstatt.nachrechnen import NachrechnenFehler
+
+    aufgabe_pruefen(_zahl(rechnung="geheimwort(1)"), sources=SRC, fach="mathe")
+    assert "name_unerlaubt" in caplog.text and "geheimwort" not in caplog.text
+    _rechner(monkeypatch, "nachrechnen", NachrechnenFehler("zeitlimit"), NachrechnenFehler("kind_exit_1"))
+    aufgabe_pruefen(_zahl(), sources=SRC, fach="mathe")
+    assert "zeitlimit" in caplog.text and "kind_exit_1" in caplog.text
+
+
+def test_hoechstens_vier_rechnen_zugleich_und_die_wiederholung_allein(monkeypatch: pytest.MonkeyPatch) -> None:
+    import threading
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    from spaces.learning.services.werkstatt.nachrechnen import NachrechnenFehler
+
+    wert, sperre, vier = _zahl().value, threading.Lock(), threading.Barrier(4)
+    laufend: list[str] = []
+    gesehen: list[list[str]] = []
+
+    def rechnen(_rechnung: str, *, timeout_s: float | None = None) -> float:
+        art = "erst" if timeout_s is None else "wieder"
+        with sperre:
+            laufend.append(art)
+            gesehen.append(list(laufend))
+            nummer = len(gesehen)
+        if nummer <= 4:
+            vier.wait(10)  # four do run side by side
+        time.sleep(0.01)
+        with sperre:
+            laufend.remove(art)
+        if art == "erst":
+            raise NachrechnenFehler("zeitlimit")
+        return wert
+
+    monkeypatch.setattr("spaces.learning.services.werkstatt.pruefung.nachrechnen", rechnen)
+    with ThreadPoolExecutor(12) as faeden:  # more callers than places, as from several requests
+        laeufe = [faeden.submit(aufgabe_pruefen, _zahl(), sources=SRC, fach="mathe") for _ in range(12)]
+        assert [lauf.result(30) for lauf in laeufe] == [[]] * 12
+    assert max(map(len, gesehen)) == 4 and len(gesehen) == 24
+    assert all(g == ["wieder"] for g in gesehen if "wieder" in g)

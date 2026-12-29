@@ -18,7 +18,7 @@ import logging
 import re
 import secrets
 import string
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from types import SimpleNamespace
 from typing import Any
 from uuid import NAMESPACE_URL, uuid5
@@ -82,9 +82,10 @@ def _gemischt(eintraege: list[Any], schluessel: Callable[[Any], Any] = lambda e:
 
 
 def _hashes_je_konzept(eintraege: list[dict[str, Any]]) -> dict[str, frozenset[str]]:
+    """Read without the schema: a version released before may no longer fit it."""
     je_konzept: dict[str, set[str]] = {}
     for e in eintraege:
-        for key in inhalt_lesen(e["content"]).concept_ids:
+        for key in e["content"].get("concept_ids") or []:
             je_konzept.setdefault(key, set()).add(e["loesung_hash"])
     return {key: frozenset(h) for key, h in je_konzept.items()}
 
@@ -192,34 +193,10 @@ class WerkstattKatalog:
         for i, (eintrag, inhalt) in enumerate(inhalte):
             key = eintrag["aufgaben_key"]
             item_id = _stable_id(course_id, course_revision, "item", key)
-            alle = list(dict.fromkeys(refs[c] for c in inhalt.citation_ids if c in refs))
-            # The grader gets every source; only the learner's view and the hints are filtered.
-            cited = belege_auswaehlen(alle)
-            item_type, erwartet, config, rubrik = _item_felder(
-                item_id, inhalt, (graph_bilder or {}).get(i), mathe=mathe, code_regeln=code_regeln
-            )
-            scoring_config: dict[str, Any] = {
-                "source_refs": alle, "anzeige_refs": cited,
-                "hints": _section_hints(cited, mathe=mathe), "options": [],
-                "presentation": {}, **config,
-            }
-            sichtbar = {
-                k: v for k, v in (("fall", getattr(inhalt, "fall", None)),
-                                  ("vorlage", getattr(inhalt, "vorlage", None)),
-                                  ("vorlage_felder", getattr(inhalt, "vorlage_felder", None))) if v is not None
-            }
-            if sichtbar:
-                scoring_config["presentation"] = {**scoring_config["presentation"], **sichtbar}
-            if mathe:
-                # Opt-in: the practice window typesets $…$ only for math courses.
-                scoring_config["presentation"] = {**scoring_config["presentation"], "math": True}
-            session.add(AdaptiveItem(
-                id=item_id, course_id=course_id, course_revision=course_revision,
-                activity_id=key, item_type=item_type, difficulty=STARTING_DIFFICULTY,
-                # The release passed the Werkstatt checks; blocking findings stop it earlier.
-                quality_status="approved", expected_answer=erwartet,
-                scoring_config=scoring_config,
-                rubric=rubrik, listen_platz=i + 1,
+            session.add(aufgabe_als_item(
+                inhalt, item_id=item_id, course_id=course_id, course_revision=course_revision,
+                activity_id=key, listen_platz=i + 1, refs=refs, graph_bilder=(graph_bilder or {}).get(i),
+                mathe=mathe, code_regeln=code_regeln,
             ))
             session.flush()
             for konzept in dict.fromkeys(inhalt.concept_ids):
@@ -301,6 +278,44 @@ class WerkstattKatalog:
 # item shapes
 
 
+def aufgabe_als_item(
+    inhalt: AufgabeInhalt, *, item_id: str, course_id: str, course_revision: int, activity_id: str,
+    listen_platz: int, refs: Mapping[str, str], graph_bilder: list[dict[str, Any]] | None = None,
+    mathe: bool = False, code_regeln: Mapping[str, str] | None = None,
+) -> AdaptiveItem:
+    """The engine item of one task, not added to any session: the catalog stores it, the Werkstatt's
+    view (``lernansicht``) only projects it. ``refs``: citation id -> source reference."""
+    alle = list(dict.fromkeys(refs[c] for c in inhalt.citation_ids if c in refs))
+    # The grader gets every source; only the learner's view and the hints are filtered.
+    cited = belege_auswaehlen(alle)
+    item_type, erwartet, config, rubrik = _item_felder(
+        item_id, inhalt, graph_bilder, mathe=mathe, code_regeln=code_regeln
+    )
+    scoring_config: dict[str, Any] = {
+        "source_refs": alle, "anzeige_refs": cited,
+        "hints": _section_hints(cited, mathe=mathe), "options": [],
+        "presentation": {}, **config,
+    }
+    sichtbar = {
+        k: v for k, v in (("fall", getattr(inhalt, "fall", None)),
+                          ("vorlage", getattr(inhalt, "vorlage", None)),
+                          ("vorlage_felder", getattr(inhalt, "vorlage_felder", None))) if v is not None
+    }
+    if sichtbar:
+        scoring_config["presentation"] = {**scoring_config["presentation"], **sichtbar}
+    if mathe:
+        # Opt-in: the practice window typesets $…$ only for math courses.
+        scoring_config["presentation"] = {**scoring_config["presentation"], "math": True}
+    return AdaptiveItem(
+        id=item_id, course_id=course_id, course_revision=course_revision,
+        activity_id=activity_id, item_type=item_type, difficulty=STARTING_DIFFICULTY,
+        # The release passed the Werkstatt checks; blocking findings stop it earlier.
+        quality_status="approved", expected_answer=erwartet,
+        scoring_config=scoring_config,
+        rubric=rubrik, listen_platz=listen_platz,
+    )
+
+
 def _mit_bild(inhalt: Offen | Fall | Skizze) -> dict[str, Any]:
     """`presentation` with the task's picture and its source, or nothing: the picture was stored when it
     was chosen, the release only passes its path on."""
@@ -309,7 +324,7 @@ def _mit_bild(inhalt: Offen | Fall | Skizze) -> dict[str, Any]:
 
 def _item_felder(
     item_id: str, inhalt: AufgabeInhalt, graph_bilder: list[dict[str, Any]] | None = None,
-    *, mathe: bool = False, code_regeln: dict[str, str] | None = None,
+    *, mathe: bool = False, code_regeln: Mapping[str, str] | None = None,
 ) -> tuple[str, dict[str, Any], dict[str, Any], list[dict[str, Any]]]:
     """``(item_type, expected_answer, scoring_config, rubric)`` for one released task.
     ``graph_bilder``: the drawn graphs of a matching task, if already made; ``mathe``: the

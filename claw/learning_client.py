@@ -23,6 +23,7 @@ ACTOR_ID = "learning-claw"
 SPACE_ID = "learning"
 _TIMEOUT_SECONDS = 30.0
 _MESSAGE_LIMIT = 500
+PRUEFUNG_NICHT_MOEGLICH = "pruefung_nicht_moeglich"
 
 
 class LearningUnavailable(Exception):
@@ -96,9 +97,11 @@ class LearningClient:
         return self._request("GET", self.api_url + path, roles, extra=extra, timeout=timeout)
 
     def patch(
-        self, path: str, body: dict[str, Any], *, roles: str, extra: dict[str, str] | None = None
+        self, path: str, body: dict[str, Any], *, roles: str, extra: dict[str, str] | None = None,
+        timeout: float | None = None,
     ) -> dict[str, Any]:
-        return self._request("PATCH", self.api_url + path, roles, json_body=body, extra=extra)
+        return self._request(
+            "PATCH", self.api_url + path, roles, json_body=body, extra=extra, timeout=timeout)
 
     def put_bytes(
         self, path: str, daten: bytes, *, roles: str, content_type: str = "application/octet-stream"
@@ -170,10 +173,13 @@ class LearningClient:
         except httpx.HTTPError as error:
             logger.warning("Learning request failed: %s", type(error).__name__)
             raise LearningUnavailable("Learning ist nicht erreichbar") from error
-        if response.status_code >= 500:
+        data = _json_object(response)
+        # A 503 that Learning itself gives before it wrote anything is an answer, not an outage.
+        if response.status_code >= 500 and not (
+            response.status_code == 503 and data.get("code") == PRUEFUNG_NICHT_MOEGLICH
+        ):
             logger.warning("Learning answered %s", response.status_code)
             raise LearningUnavailable("Learning ist nicht erreichbar")
-        data = _json_object(response)
         if response.status_code >= 400:
             code = data.get("code")
             message = data.get("message")

@@ -27,6 +27,11 @@ from spaces.learning.services.werkstatt.pruefung import (
 )
 
 
+# No fault of the text, so no rewrite lifts them: the first goes with the test run on the PC, the
+# second with another check.
+_NICHT_AM_TEXT = frozenset({"code_ungeprueft", "pruefung_nicht_moeglich"})
+
+
 class AufgabeAusgabe(BaseModel):
     """Wrapper: the gateway needs a BaseModel, the task is a discriminated union."""
 
@@ -164,8 +169,7 @@ async def aufgabe_ausformulieren(
     # In a thread: a number task's check runs a child process (up to its time limit).
     inhalt = _ohne_testlauf(inhalt)
     befunde = await asyncio.to_thread(aufgabe_pruefen, inhalt, sources=sources, fach=fach)
-    # `code_ungeprueft` is no fault of the text: the test run on the PC lifts it, not a rewrite.
-    reparierbar = [b for b in befunde if b["code"] != "code_ungeprueft"]
+    reparierbar = [b for b in befunde if b["code"] not in _NICHT_AM_TEXT]
     if reparierbar:
         reparatur = {**payload, "reviewer_feedback": [b["text"] for b in reparierbar]}
         inhalt, zitate = quellen_aufloesen(

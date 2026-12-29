@@ -1,0 +1,46 @@
+/* Vorschau einer Aufgabe; Kärtchen, Fall und Fenster wie auf der Lernfläche (../seite/huelle.css).
+   Keine Höhe für html und body: die Seite meldet ihre eigene Höhe an den Rahmen. */
+*, *::before, *::after { box-sizing: border-box; }
+body { margin: 0; font: 16px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; color: #17191c; background: #fff; }
+button, input, textarea { font: inherit; color: inherit; max-width: 100%; }
+button { cursor: pointer; }
+:focus-visible { outline: 3px solid #3a6ea5; outline-offset: 2px; }
+
+/* position: KaTeX setzt seinen Hilfstext absolut; er bleibt so in der Karte. */
+.karte { position: relative; padding: .75rem; overflow-x: auto; overflow-wrap: anywhere; }
+.aufgabe { margin: 0 0 .75rem; font-weight: 600; white-space: pre-wrap; }
+.hinweistext { margin: .5rem 0; color: #55524a; font-size: .95rem; }
+.vorschau { margin: .75rem 0 0; padding-top: .5rem; border-top: 1px solid #e4e1d8; }
+.vorlage { margin: .25rem 0 .5rem; padding-left: 1.2rem; }
+
+.fall { margin: .5rem 0; padding: .4rem .7rem; border: 1px solid #c9c6bc; border-radius: .5rem; background: #faf9f5; }
+.fall summary { min-height: 2.75rem; display: flex; align-items: center; font-weight: 600; cursor: pointer; }
+.fall p { margin: 0 0 .5rem; white-space: pre-wrap; }
+
+.bild { display: block; max-width: 100%; height: auto; border: 1px solid #e4e1d8; border-radius: .4rem; }
+.schildbild { display: inline-block; vertical-align: top; width: 20rem; max-width: 100%; margin: 0 .75rem .75rem 0; }
+.schildbild figcaption { margin: 0 0 .25rem; font-weight: 600; }
+
+.kaertchen { margin: .5rem 0; }
+.kaertchen-reihe { display: flex; flex-wrap: wrap; gap: .5rem; margin: .4rem 0; }
+.kaertchen-knopf { min-height: 2.75rem; min-width: 2.75rem; padding: .3rem .8rem; border: 1px solid #17191c; border-radius: .5rem; background: #fff; text-align: left; overflow-wrap: anywhere; }
+.kaertchen-knopf[aria-pressed="true"] { background: #17191c; color: #fff; box-shadow: 0 0 0 2px #3a6ea5; }
+.kaertchen-nr { display: inline-block; min-width: 1.2rem; margin-right: .4rem; padding: 0 .3rem; border-radius: .6rem; background: #3a6ea5; color: #fff; font-size: .75rem; text-align: center; }
+.kaertchen-zeile { margin: .4rem 0; }
+.kaertchen-links { margin: 0; font-weight: 600; }
+.kaertchen-legende { margin: .4rem 0; padding-left: 1.2rem; list-style: none; color: #55524a; font-size: .95rem; }
+
+input { width: 12rem; min-height: 2.5rem; padding: 0 .5rem; border: 1px solid #c9c6bc; border-radius: .5rem; background: #fff; color: #17191c; }
+.luecke { margin: 0 0 .5rem; line-height: 2.75rem; white-space: pre-wrap; }
+.luecke.befehl { padding: .4rem .7rem; border-radius: .5rem; background: #17191c; color: #f4f4f4; font-family: ui-monospace, Consolas, monospace; }
+.luecke input { margin: 0 .35rem; line-height: 1.5; }
+.zahl { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; }
+.code { display: block; width: 100%; padding: .5rem .6rem; border: 1px solid #c9c6bc; border-radius: .5rem; background: #fff; font-family: ui-monospace, Consolas, monospace; font-size: .9rem; resize: vertical; }
+
+.fenster { position: relative; width: 100%; max-width: 560px; overflow: hidden; border: 1px solid #c9c6bc; border-radius: .4rem; container-type: inline-size; }
+.fenster img { position: absolute; inset: 0; width: 100%; height: 100%; }
+.fenster-luecke, .fenster-spiegel {
+  position: absolute; min-height: 0; padding: 0 .25rem; border: 2px solid #b4681a; border-radius: 2px;
+  background: #fff8ec; color: #17191c; font-family: ui-monospace, Consolas, monospace; line-height: 1;
+}
+.fenster-spiegel { display: flex; align-items: center; overflow: hidden; white-space: nowrap; border-style: dashed; color: #55524a; }

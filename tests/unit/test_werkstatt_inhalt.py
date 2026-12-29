@@ -69,6 +69,17 @@ def test_quiz_ohne_richtige_option_ist_ungueltig() -> None:
         inhalt_lesen(quiz(correct=[]))
 
 
+def test_befehl_ohne_zulaessige_antwort_ist_ungueltig() -> None:
+    leer = [{"blank_id": "b1", "accepted": [" ", "\t"]}]
+    with pytest.raises(ValidationError):
+        inhalt_lesen(luecke(blanks=leer))
+    assert inhalt_lesen(luecke(blanks=[{"blank_id": "b1", "accepted": [" ", "ChildItem"]}])).kind == "cloze"
+    # Without a shell nothing is drawn: still readable, the checks report the empty blank.
+    assert inhalt_lesen(luecke(blanks=leer, shell=None)).kind == "cloze"
+    # A version stored before this rule can be corrected.
+    assert fassungs_art(luecke(blanks=leer), luecke()) == "neu"
+
+
 def test_luecke_platzhalter_muessen_zu_luecken_passen() -> None:
     with pytest.raises(ValidationError):
         inhalt_lesen(luecke(template="Get-{{b1}} {{b2}}"))

@@ -15,6 +15,7 @@ from spaces.learning.services.lernsequenz.medien import save_media
 from spaces.learning.services.werkstatt.aufgabenbild import quellenzeile
 from spaces.learning.services.werkstatt.graph import graphen_zeichnen
 from spaces.learning.services.werkstatt.inhalt import (
+    AufgabeInhalt,
     Code,
     Fall,
     GraphAngabe,
@@ -74,6 +75,13 @@ def _graph_bilder(angaben: list[GraphAngabe]) -> list[str | None]:
         return [None for _ in angaben]
 
 
+def _paare(teile: list[str], inhalt: Zuordnung) -> str:
+    loesung = "Paare: " + "; ".join(teile)
+    if inhalt.beziehung is not None:
+        loesung += f"; Beziehung: {_BEZIEHUNG[inhalt.beziehung]}"
+    return loesung
+
+
 def _zuordnung_mit_graphen(inhalt: Zuordnung) -> tuple[str, str, list[dict[str, Any]]]:
     """Learner text with "Graph A"/"Graph 1" in place of each graph, the drawn pictures (or
     ``None`` as a placeholder) per label, and the author's solution with the terms."""
@@ -113,10 +121,7 @@ def _zuordnung_mit_graphen(inhalt: Zuordnung) -> tuple[str, str, list[dict[str, 
         f"{seite(p.left, links_namen[i], p.left_graph)} -> {seite(p.right, rechts_namen[i], p.right_graph)}"
         for i, p in enumerate(inhalt.pairs)
     ]
-    loesung = "Paare: " + "; ".join(teile)
-    if inhalt.beziehung is not None:
-        loesung += f"; Beziehung: {_BEZIEHUNG[inhalt.beziehung]}"
-    return text, loesung, bilder
+    return text, _paare(teile, inhalt), bilder
 
 
 _SPRACHE = {"python": "Python", "javascript": "JavaScript"}
@@ -158,9 +163,51 @@ def _mit_bild(text: str, inhalt: Offen | Fall | Skizze) -> tuple[str, str | None
     return f"{text}\n\n{quellenzeile(inhalt.bild)}", inhalt.bild.image
 
 
+def _loesung(inhalt: AufgabeInhalt) -> str:
+    """The solution in words of the task itself, without letters or numbers of any shown order."""
+    if isinstance(inhalt, Quiz):
+        return "Richtig: " + "; ".join(o.text for o in inhalt.options if o.option_id in inhalt.correct_option_ids)
+    if isinstance(inhalt, (Offen, Fall)):
+        return f"Erwartete Antwort: {inhalt.expected_answer}"
+    if isinstance(inhalt, Luecke):
+        return "Akzeptiert: " + "; ".join(f"{b.blank_id}: {' / '.join(b.accepted)}" for b in inhalt.blanks)
+    if isinstance(inhalt, Reihenfolge):
+        return "Richtige Reihenfolge: " + " > ".join(inhalt.items)
+    if isinstance(inhalt, Zuordnung):
+        # A graph by its term alone: the author's note next to it may itself read "Graph A".
+        return _paare([
+            f"{p.left_graph.term if p.left_graph else p.left} -> {p.right_graph.term if p.right_graph else p.right}"
+            for p in inhalt.pairs
+        ], inhalt)
+    if isinstance(inhalt, Zahl):
+        return f"Lösung: {inhalt.value:g} (± {inhalt.tolerance:g}); Rechnung: {inhalt.rechnung}"
+    kriterien = "Kriterien: " + "; ".join(f"{r.description} ({r.points})" for r in inhalt.rubric)
+    if isinstance(inhalt, Skizze):
+        return f"Musterskizze: {inhalt.expected_answer}\n{kriterien}"
+    tests = "\n".join(f"- {t.name}: Eingabe {t.eingabe!r} -> erwartet {t.erwartet!r}" for t in inhalt.tests)
+    return "\n".join([
+        "Musterlösung:", inhalt.musterloesung, "", "Testfälle:", tests, "",
+        f"Testlauf: {_testlauf_stand(inhalt)}", kriterien,
+    ])
+
+
+def loesung_text(content: dict[str, Any]) -> str:
+    """The solution next to the embedded view, which shuffles differently from ``vorschau``. Draws nothing."""
+    return _loesung(inhalt_lesen(content))
+
+
+def _lektion(inhalt: AufgabeInhalt) -> str | None:
+    return f"{inhalt.lektion.title}\n\n{inhalt.lektion.body}" if inhalt.lektion else None
+
+
+def lektion_text(content: dict[str, Any]) -> str | None:
+    return _lektion(inhalt_lesen(content))
+
+
 def vorschau(content: dict[str, Any]) -> dict[str, Any]:
     inhalt = inhalt_lesen(content)
     bild: str | None = None
+    loesung: str | None = None
     extra: dict[str, Any] = {}
     if isinstance(inhalt, Quiz):
         zeilen = [f"{_BUCHSTABEN[i]}) {o.text}" for i, o in enumerate(inhalt.options)]
@@ -171,17 +218,12 @@ def vorschau(content: dict[str, Any]) -> dict[str, Any]:
         loesung = "Richtig: " + ", ".join(richtig)
     elif isinstance(inhalt, (Offen, Fall)):
         text, bild = _mit_bild(inhalt.prompt, inhalt)
-        loesung = f"Erwartete Antwort: {inhalt.expected_answer}"
     elif isinstance(inhalt, Luecke):
         text = f"{inhalt.prompt}\n\n{_PLATZHALTER.sub('____', inhalt.template)}"
         bild = _bild(inhalt)
-        loesung = "Akzeptiert: " + "; ".join(
-            f"{b.blank_id}: {' / '.join(b.accepted)}" for b in inhalt.blanks
-        )
     elif isinstance(inhalt, Reihenfolge):
         gemischt = _gemischt(inhalt.items, inhalt.prompt)
         text = "\n".join([inhalt.prompt, "", *(f"{i}. {s}" for i, s in enumerate(gemischt, start=1))])
-        loesung = "Richtige Reihenfolge: " + " > ".join(inhalt.items)
     elif isinstance(inhalt, Zuordnung) and inhalt.hat_graphen:
         text, loesung, bilder = _zuordnung_mit_graphen(inhalt)
         extra["bilder"] = bilder
@@ -190,29 +232,17 @@ def vorschau(content: dict[str, Any]) -> dict[str, Any]:
         links = [f"{i}. {p.left}" for i, p in enumerate(inhalt.pairs, start=1)]
         rechte = [f"{_BUCHSTABEN[i]}) {r}" for i, r in enumerate(rechts)]
         text = "\n".join([inhalt.prompt, "", *links, "", *rechte])
-        loesung = "Paare: " + "; ".join(f"{p.left} -> {p.right}" for p in inhalt.pairs)
     elif isinstance(inhalt, Zahl):
         feld = f"{inhalt.label} ____" if inhalt.label else "____"
         text = "\n".join([inhalt.prompt, "", feld])
-        loesung = f"Lösung: {inhalt.value:g} (± {inhalt.tolerance:g}); Rechnung: {inhalt.rechnung}"
     elif isinstance(inhalt, Skizze):
         text, bild = _mit_bild(inhalt.prompt, inhalt)
-        loesung = f"Musterskizze: {inhalt.expected_answer}\nKriterien: " + "; ".join(
-            f"{r.description} ({r.points})" for r in inhalt.rubric
-        )
     elif isinstance(inhalt, Code):
         text = "\n".join([inhalt.prompt, "", f"Sprache: {_SPRACHE[inhalt.sprache]}",
                           *([_erlaubnis_zeile(inhalt)] if inhalt.erlaubnisse else []),
                           *(["", "Startcode:", inhalt.startcode] if inhalt.startcode.strip() else [])])
-        tests = "\n".join(
-            f"- {t.name}: Eingabe {t.eingabe!r} -> erwartet {t.erwartet!r}" for t in inhalt.tests
-        )
-        loesung = "\n".join([
-            "Musterlösung:", inhalt.musterloesung, "", "Testfälle:", tests, "",
-            f"Testlauf: {_testlauf_stand(inhalt)}",
-            "Kriterien: " + "; ".join(f"{r.description} ({r.points})" for r in inhalt.rubric),
-        ])
     else:  # pragma: no cover - the union is closed
         raise TypeError(type(inhalt).__name__)
-    lektion = f"{inhalt.lektion.title}\n\n{inhalt.lektion.body}" if inhalt.lektion else None
-    return {"text": text, "bild": bild, "loesung": loesung, "lektion": lektion, **extra}
+    if loesung is None:  # nothing in it refers to the letters and numbers of the text above
+        loesung = _loesung(inhalt)
+    return {"text": text, "bild": bild, "loesung": loesung, "lektion": _lektion(inhalt), **extra}

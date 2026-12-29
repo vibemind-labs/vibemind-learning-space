@@ -51,6 +51,7 @@ from .pruefung_seite import PruefungStore
 from .zeichnung import Zeichnung, ZeichnungStore
 from .learning_client import (
     LearningClient,
+    PRUEFUNG_NICHT_MOEGLICH,
     LearningRejected,
     LearningUnavailable,
     idempotency_key,
@@ -113,8 +114,11 @@ _REASONS = {
     "konflikt": "Die Aufgabe wurde inzwischen geaendert - die neueste Fassung steht in `neueste`",
     "freigabe_nicht_offen": "Diese Freigabe ist nicht mehr offen - bitte erneut anzeigen",
     "learnhouse_stand_veraltet": "Der Kurs wurde in LearnHouse inzwischen geaendert - bitte erneut anzeigen",
+    "fach_geaendert": "Das Fach des Kurses wurde inzwischen geaendert - bitte erneut anzeigen",
     "nichts_zu_veroeffentlichen": "Seit der letzten Freigabe hat sich nichts geaendert",
     "freigabe_blockiert": "Die Freigabe ist durch Befunde blockiert",
+    "pruefung_nicht_moeglich": "Eine Aufgabe liess sich gerade nicht nachrechnen - es wurde nichts "
+                               "veroeffentlicht, bitte in einer halben Minute erneut freigeben",
     "freigabe_id_reused": "Diese Freigabe wurde in LearnHouse schon verwendet - bitte erneut anzeigen",
     "kurs_unbekannt": "Kurs nicht gefunden",
 }
@@ -834,15 +838,20 @@ def _ws_get(path: str) -> dict[str, Any]:
     return _run(lambda client: client.get(_WERKSTATT + path, roles=ROLE_AUTHOR))
 
 
-def _ws_post(path: str, body: dict[str, Any]) -> dict[str, Any]:
+def _ws_post(path: str, body: dict[str, Any], *, timeout: float | None = None) -> dict[str, Any]:
     return _run(
-        lambda client: client.post(_WERKSTATT + path, body, roles=ROLE_AUTHOR, extra=_AUTOR)
+        lambda client: client.post(
+            _WERKSTATT + path, body, roles=ROLE_AUTHOR, extra=_AUTOR, timeout=timeout
+        )
     )
 
 
 def _ws_patch(path: str, body: dict[str, Any]) -> dict[str, Any]:
     return _run(
-        lambda client: client.patch(_WERKSTATT + path, body, roles=ROLE_AUTHOR, extra=_AUTOR)
+        lambda client: client.patch(
+            _WERKSTATT + path, body, roles=ROLE_AUTHOR, extra=_AUTOR,
+            timeout=_FREIGEBEN_TIMEOUT_SECONDS,  # a changed task is checked before the answer
+        )
     )
 
 
@@ -995,7 +1004,10 @@ def werkstatt_fassungen(task_id: str) -> dict[str, Any]:
 
 def werkstatt_zurueckholen(task_id: str, fassung: int) -> dict[str, Any]:
     """Holt eine fruehere Fassung als neue neueste Fassung zurueck."""
-    return _ws_post(f"/aufgaben/{_seg(task_id)}/zurueckholen", {"number": fassung})
+    return _ws_post(
+        f"/aufgaben/{_seg(task_id)}/zurueckholen", {"number": fassung},
+        timeout=_FREIGEBEN_TIMEOUT_SECONDS,  # the version is checked anew
+    )
 
 
 def werkstatt_vorschau(task_id: str, fassung: int | None = None) -> dict[str, Any]:
@@ -1352,8 +1364,9 @@ def werkstatt_auftrag(auftrag_id: str) -> dict[str, Any]:
 TELEGRAM_SKRIPT_ENV = "LEARNING_CLAW_TELEGRAM_SKRIPT"
 LOG_DIR_ENV = "LEARNING_CLAW_LOG_DIR"
 _TELEGRAM_TIMEOUT_SECONDS = 20
-# The release writes LearnHouse and then the practice catalog (drawn windows included); that
-# outlasts the client's normal 30 s.
+# Preparing checks every task anew (calculations and graphs in child processes); the release does
+# too, then writes LearnHouse and the practice catalog (drawn windows included). Both outlast the
+# client's normal 30 s.
 _FREIGEBEN_TIMEOUT_SECONDS = 120.0
 
 
@@ -1472,6 +1485,7 @@ def werkstatt_freigabe_anzeigen(course_id: str, neu_ausliefern: bool = False) ->
         data = client.post(
             f"{_WERKSTATT}/kurse/{_seg(course_id)}/freigabe",
             {"neu_ausliefern": True} if neu_ausliefern else {}, roles=ROLE_AUTHOR, extra=_AUTOR,
+            timeout=_FREIGEBEN_TIMEOUT_SECONDS,
         )
         titel = str(data.get("titel") or course_id)
         inhalt = {
@@ -1509,8 +1523,9 @@ def werkstatt_freigabe_anzeigen(course_id: str, neu_ausliefern: bool = False) ->
 def werkstatt_freigeben(geheimnis: str) -> dict[str, Any]:
     """Release a Werkstatt state after the owner pressed the button (not a model tool).
 
-    The approval is used up even if the release then fails; the API refuses a release whose
-    LearnHouse course moved since it was prepared."""
+    The approval is used up even if the release then fails, except when the API says it could
+    not check a task and wrote nothing; the API refuses a release whose LearnHouse course moved
+    since it was prepared."""
 
     def act(client: LearningClient) -> dict[str, Any]:
         try:
@@ -1518,15 +1533,20 @@ def werkstatt_freigeben(geheimnis: str) -> dict[str, Any]:
         except FreigabeAbgelehnt as error:
             raise LearningRejected("freigabe_abgelehnt", error.grund, 0) from error
         ref = anzeige.approval_ref
-        data = client.post(
-            f"{_WERKSTATT}/freigaben/{_seg(anzeige.job_id)}/freigeben",
-            {"approval_ref": ref},
-            roles=ROLE_PUBLISHER,
-            idempotency_key_value=idempotency_key(
-                "werkstatt_freigeben", {"freigabe_id": anzeige.job_id, "approval_ref": ref}
-            ),
-            timeout=_FREIGEBEN_TIMEOUT_SECONDS,
-        )
+        try:
+            data = client.post(
+                f"{_WERKSTATT}/freigaben/{_seg(anzeige.job_id)}/freigeben",
+                {"approval_ref": ref},
+                roles=ROLE_PUBLISHER,
+                idempotency_key_value=idempotency_key(
+                    "werkstatt_freigeben", {"freigabe_id": anzeige.job_id, "approval_ref": ref}
+                ),
+                timeout=_FREIGEBEN_TIMEOUT_SECONDS,
+            )
+        except LearningRejected as error:
+            if error.code == PRUEFUNG_NICHT_MOEGLICH:
+                _freigaben.zuruecklegen(anzeige)
+            raise
         ergebnis: dict[str, Any] = {
             "freigabe_id": data.get("freigabe_id", anzeige.job_id),
             "titel": anzeige.inhalt.get("titel"),

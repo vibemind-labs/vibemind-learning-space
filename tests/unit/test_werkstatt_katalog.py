@@ -26,6 +26,7 @@ from spaces.learning.services.adaptive_engine.session_service import (
     SessionTurn,
 )
 from spaces.learning.services.db.models import Base
+from spaces.learning.services.werkstatt.befunde import Quellen
 from spaces.learning.services.werkstatt.freigabe import (
     freigabe_ausfuehren,
     freigabe_vorbereiten,
@@ -37,6 +38,7 @@ from spaces.learning.tests.unit.test_werkstatt_freigabe_ausfuehren import FakeGa
 
 COURSE = "6d0f4b8e-3a51-4c1e-9f0a-2b7c1d9e4a10"
 LERNENDE = "lernende-a"
+QUELLEN = Quellen((), ())
 
 
 def _factory(tmp_path: Path) -> sessionmaker[Session]:
@@ -360,10 +362,10 @@ def _fassung(s: WerkstattStore, task_id: str, content: dict[str, Any], art: str)
 
 
 async def _freigeben(s: WerkstattStore, katalog: Any, revision: int) -> dict[str, Any]:
-    v = freigabe_vorbereiten(s, COURSE, autor="kursleitung-a", learnhouse_revision=revision)
+    v = freigabe_vorbereiten(s, COURSE, autor="kursleitung-a", learnhouse_revision=revision, quellen=QUELLEN)
     return await freigabe_ausfuehren(
         s, FakeGateway(), v["freigabe_id"], approval_ref="klick", learnhouse_revision=revision,
-        katalog=katalog,
+        quellen=QUELLEN, katalog=katalog,
     )
 
 
@@ -414,6 +416,27 @@ async def test_erste_freigabe_nach_uebernahme_behaelt_lernstand(tmp_path):
     s.herkunft_setzen({t1: ("fabrik-a", None), t2: ("fabrik-b", None)})  # as the takeover keeps them
     _fassung(s, t1, _quiz("Mit welchem Befehl listen Sie Dateien auf?", "k1"), "textkorrektur")
     _fassung(s, t2, _quiz("Welcher Befehl wechselt den Ordner?", "k2", ["c"]), "neu")
+
+    r = await _freigeben(s, katalog, 2)
+
+    assert r["katalog"]["lernstand_uebernommen"] == 1
+    assert _zeilen(factory, ConceptMastery, _konzept_id(factory, 3, "k1"))
+    assert _zeilen(factory, ConceptMastery, _konzept_id(factory, 3, "k2")) == []
+
+
+@pytest.mark.asyncio
+async def test_unlesbare_fruehere_fassung_haelt_den_katalog_nicht_auf(tmp_path):
+    # The taken-over version of k2 no longer fits the schema: k1 keeps its state, k2 starts anew.
+    factory = _factory(tmp_path)
+    s = _store(factory)
+    katalog = WerkstattKatalog(factory)
+    a, b = _quiz("Welcher Befehl listet Dateien auf?", "k1"), _quiz("Welcher Befehl wechselt den Ordner?", "k2", ["b"])
+    katalog.projizieren(COURSE, 2, [_eintrag("fabrik-a", a), _eintrag("fabrik-b", b)], None)
+    _lernen(factory, 2)
+    unlesbar = {**_luecke(), "concept_ids": ["k2"], "blanks": [{"blank_id": "befehl", "accepted": [" "]}]}
+    t1, t2 = _aufgabe(s, a, art="uebernommen"), _aufgabe(s, unlesbar, art="uebernommen")
+    s.herkunft_setzen({t1: ("fabrik-a", None), t2: ("fabrik-b", None)})
+    _fassung(s, t2, b, "neu")
 
     r = await _freigeben(s, katalog, 2)
 

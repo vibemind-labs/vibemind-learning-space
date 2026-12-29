@@ -1339,7 +1339,7 @@ class PenEchoMcp:
         try:
             objekt_id = _an_ecke(belegung, region, "text")
             if objekt_id is None:
-                objekt_id = self._struktur(self._werkzeug("penecho_edit_canvas", argumente)).get("objectId")
+                objekt_id = self._aufgabentext_setzen(argumente)
         except PenEchoFlaecheVoll:
             voll = True
             # PenEcho prueft die Grenze vor dem Platz: auch eine schon vorhandene Aufgabe scheitert hier.
@@ -1356,7 +1356,7 @@ class PenEchoMcp:
                 # Jemand hat den Textplatz belegt (z. B. PenEchos KI nach einer Abgabe): PenEcho waehlt frei.
                 del argumente["region"]
                 argumente["requestId"] = f"aufgabe-{aufgabe_id}-{nummer}-frei"[:MAX_SCHLUESSEL]
-                objekt_id = self._struktur(self._werkzeug("penecho_edit_canvas", argumente)).get("objectId")
+                objekt_id = self._aufgabentext_setzen(argumente)
         if eigener_fall and not voll:
             self._fall_setzen(session_id, aufgabe_id, nummer, eigener_fall, fallfeld(b), belegung)
         # Vor dem Rahmen: draw_ink verlangt ein sichtbares Board (ACTIVE_CANVAS_REQUIRED).
@@ -1381,6 +1381,21 @@ class PenEchoMcp:
             gemeldet = self._feld_melden(session_id, feld)
             if not gemeldet or self._ist_gruppensitzung(session_id):
                 self._feld_zeichnen(session_id, aufgabe_id, nummer, feld, praefix, zeigen=zeigen)
+
+    def _aufgabentext_setzen(self, argumente: dict[str, Any]) -> Any:
+        """create_text mit fester Kennung; liefert die objectId.
+
+        Hat diese Sitzung die Kennung schon mit einem anderen Text (die Aufgabe wurde seither geaendert), waere das
+        fuer immer REQUEST_ID_CONFLICT: dann eine Kennung mit Pruefsumme, die beim naechsten Mal wieder dieselbe ist.
+        """
+        try:
+            ergebnis = self._werkzeug("penecho_edit_canvas", argumente)
+        except PenEchoAnfrageSchonBekannt:
+            inhalt = json.dumps([argumente["text"], argumente.get("region")], sort_keys=True)
+            pruefsumme = hashlib.sha256(inhalt.encode("utf-8")).hexdigest()[:12]
+            kennung = argumente["requestId"][:MAX_SCHLUESSEL - len(pruefsumme) - 1]
+            ergebnis = self._werkzeug("penecho_edit_canvas", {**argumente, "requestId": f"{kennung}-{pruefsumme}"})
+        return self._struktur(ergebnis).get("objectId")
 
     def _fall_setzen(
         self, session_id: str, aufgabe_id: str, nummer: int, fall: str, platz: dict[str, int],

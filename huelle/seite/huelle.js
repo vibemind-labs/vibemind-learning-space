@@ -1,12 +1,15 @@
 // Bedienteil der Lern-Huelle: Aufgabenkarte neben der PenEcho-Flaeche.
 import {
-  abgabeNummerZulaessig, anderswoErledigte, autoVerbindenFaellig, antwortAus, begriffAnzeige, begriffeZusammenfassen, begriffTitel, bildquelleAus, CODE_SPRACHEN, codeObergrenze, codeOhneFrage, codeVorgabe, codeWuensche, eingabeHinweis, endeSatz, ohneFrageHinweis,
+  abgabeNummerZulaessig, anderswoErledigte, autoVerbindenFaellig, antwortAus, begriffAnzeige, begriffeZusammenfassen, begriffTitel, CODE_SPRACHEN, codeObergrenze, codeOhneFrage, codeVorgabe, codeWuensche, eingabeHinweis, endeSatz, ohneFrageHinweis,
   erlaubnisFrage, erlaubnisStand, laengerAnbieten, laufBilder, ergebnisAus, ergebnisHinweis, fehlerText, laufText,
-  flaechenHinweis, FLAECHEN_HINWEIS, formel, klartext, korrekturAntwort, kaertchenAntwort, kaertchenKennung, kaertchenPaar, kaertchenStart, kaertchenTippen, fokusZiel,
-  istErledigt, KAERTCHEN_TYPEN, etiketten, kursErgebnis, kursVorwahl, leistenKnoepfe, leistenText, leistenZustand,
+  flaechenHinweis, FLAECHEN_HINWEIS, klartext, korrekturAntwort, kaertchenAntwort, kaertchenKennung, kaertchenPaar, kaertchenStart, kaertchenTippen,
+  istErledigt, KAERTCHEN_TYPEN, kursErgebnis, kursVorwahl, leistenKnoepfe, leistenText, leistenZustand,
   meldungFuer,
   nach409, NICHT_LESBAR, leisteSichtbar, ohneLeere, seitenleiste,SICHERN_ALLE_MS, sichernFaellig,speicherAusgang, speichernMitWiederholung, sperrHinweis, SPERR_HINWEIS,
 } from "./aufgabe.js";
+import {
+  antwortzeileBlock, bildquelleZeile, el, fallBlock, kaertchenTeile, mitFokusErsetzen, setzeText as setzeTextMit,
+} from "./karte.js";
 import {
   flaecheErneuern, flaechenAdresse, flaechenKennung, flaechenKopf, flaecheSpeichern, flaechenHerkunft, gruppeAusAdresse, kennungBelegt,
   mitFlaechenKennung, nachrichtAusFlaeche, neueFlaechenKennung, wiederholbar,
@@ -56,9 +59,7 @@ const TEXT = {
   wirdBewertet: "Wird bewertet …",
   leisteMehr: "Ganze Rückmeldung",
   leisteWeniger: "Weniger anzeigen",
-  kaertchenHinweis: "Antippen statt schreiben – oder weiter mit dem Stift auf der Fläche.",
   kaertchenAbgeben: "Mit Kärtchen abgeben",
-  fallSeitenleiste: "Fall",
 };
 const BEWERTET_NACH_MS = 4000; // Passt wartet höchstens so lange auf das Speichern, dann geht es weiter
 const ABFRAGE_MS = 2000; // Listenkurs: Stand abfragen, solange eine Abgabe bewertet wird
@@ -72,6 +73,8 @@ const MAX_RUECKFRAGE = 500; // bruecke.py MAX_FRAGE
 
 const $ = (id) => document.getElementById(id);
 const katex = () => window.katex;
+const umgebung = () => ({ katex: katex(), route: `${API}/medien/` }); // für karte.js
+const setzeText = (knoten, text, mathe) => setzeTextMit(knoten, text, mathe, katex());
 
 const z = {
   kurse: [],
@@ -120,30 +123,6 @@ const z = {
 };
 
 // ---- Hilfen -------------------------------------------------------------------------------
-function el(tag, eigenschaften = {}, ...kinder) {
-  const knoten = document.createElement(tag);
-  for (const [k, v] of Object.entries(eigenschaften)) {
-    if (k === "class") knoten.className = v;
-    else if (k === "text") knoten.textContent = v;
-    else if (k.startsWith("on")) knoten.addEventListener(k.slice(2), v);
-    else if (v === true) knoten.setAttribute(k, "");
-    else if (v !== false && v != null) knoten.setAttribute(k, String(v));
-  }
-  for (const kind of kinder) if (kind != null) knoten.append(kind);
-  return knoten;
-}
-
-function setzeText(knoten, text, mathe) {
-  if (!mathe) {
-    knoten.textContent = String(text ?? "");
-    return knoten;
-  }
-  const r = formel(text, katex());
-  if (r.html !== undefined) knoten.innerHTML = r.html; // KaTeX-Ausgabe, Rest maskiert
-  else knoten.textContent = r.text;
-  return knoten;
-}
-
 function speicher(op, schluessel, wert) {
   try {
     return op === "lesen" ? window.localStorage.getItem(schluessel) : window.localStorage.setItem(schluessel, wert);
@@ -634,13 +613,6 @@ function hilfeZeigen(inhalt) {
   $("hilfe").replaceChildren(box);
 }
 
-// Der vollständige Fall (das Brett zeigt ihn nur gekürzt) als aufklappbarer Block unter dem Aufgabentext.
-function fallBlock(task, math) {
-  const fall = task.presentation?.fall;
-  if (typeof fall !== "string" || !fall.trim()) return null;
-  return el("details", { class: "fall" }, el("summary", { text: TEXT.fallSeitenleiste }), setzeText(el("p"), fall, math));
-}
-
 // ---- Begriffs-Kärtchen: Antippen statt Schreiben ------------------------------------------------------
 function kaertchenAufgabe() {
   const t = z.turn;
@@ -653,14 +625,6 @@ function kaertchenGesperrt(task) {
   const gewaehlt = z.liste ? gewaehlteAufgabe() : null;
   const bewertet = gewaehlt !== null && (gewaehlt.status === "in_bewertung" || istErledigt(gewaehlt.status));
   return z.busy || bewertet || kaertchenAntwort(task, z.kaertchen?.zustand) === null;
-}
-
-function kaertchenKnopf(etikett, label, gedrueckt, onclick, badge) {
-  const knopf = el("button", { type: "button", class: "kaertchen-knopf", "aria-pressed": gedrueckt ? "true" : "false", onclick });
-  knopf.dataset.fokus = etikett;
-  if (badge) knopf.append(el("span", { class: "kaertchen-nr", text: String(badge) }));
-  knopf.append(setzeText(el("span"), `${etikett}) ${label}`, z.aufgabeMathe));
-  return knopf;
 }
 
 // Baut die Kärtchen nur neu, wenn sich Auswahl oder Sperrzustand ändern (sonst verlieren Klicks beim Abfragen den Knopf).
@@ -677,54 +641,20 @@ function kaertchenAktualisieren() {
   const gesperrt = kaertchenGesperrt(task);
   const plan = `${kaertchenKennung(task, zu)}|${gesperrt ? 1 : 0}|${z.busy ? 1 : 0}`;
   if (box.dataset.plan !== plan) {
-    let et;
+    const waehlen = (neu) => {
+      z.kaertchen.zustand = neu;
+      kaertchenAktualisieren();
+    };
+    let teile;
     try {
-      et = etiketten(task);
-    } catch {
+      teile = kaertchenTeile(task, zu, umgebung(), {
+        tippen: (etikett) => waehlen(kaertchenTippen(task, z.kaertchen.zustand, etikett)),
+        paar: (links, rechts) => waehlen(kaertchenPaar(z.kaertchen.zustand, links, rechts)),
+      });
+    } catch { // mehr als 26 Einträge
       box.replaceChildren();
       box.dataset.plan = plan;
       return;
-    }
-    const tippen = (etikett) => () => {
-      z.kaertchen.zustand = kaertchenTippen(task, z.kaertchen.zustand, etikett);
-      kaertchenAktualisieren();
-    };
-    const eintraege = (liste) => (Array.isArray(liste) ? liste : []);
-    const labelZu = (liste, id) => eintraege(liste).find((e) => e?.id === id)?.label ?? "";
-    const teile = [el("p", { class: "hinweistext", text: TEXT.kaertchenHinweis })];
-    if (task.type === "matching") {
-      const links = eintraege(task.presentation?.left);
-      const rechts = eintraege(task.presentation?.right);
-      for (const [nr, id] of Object.entries(et.links)) {
-        const zeile = el("div", { class: "kaertchen-zeile" },
-          setzeText(el("p", { class: "kaertchen-links" }), `${nr}) ${labelZu(links, id)}`, z.aufgabeMathe));
-        const knoepfe = el("div", { class: "kaertchen-reihe" });
-        for (const b of Object.keys(et.rechts)) {
-          const paarKnopf = el("button", {
-            type: "button", class: "kaertchen-knopf", "aria-pressed": zu.paare[nr] === b ? "true" : "false", text: b,
-            onclick: () => {
-              z.kaertchen.zustand = kaertchenPaar(z.kaertchen.zustand, nr, b);
-              kaertchenAktualisieren();
-            },
-          });
-          paarKnopf.dataset.fokus = `${nr}-${b}`;
-          knoepfe.append(paarKnopf);
-        }
-        zeile.append(knoepfe);
-        teile.push(zeile);
-      }
-      const legende = el("ul", { class: "kaertchen-legende" });
-      for (const [b, id] of Object.entries(et.rechts)) {
-        legende.append(setzeText(el("li"), `${b}) ${labelZu(rechts, id)}`, z.aufgabeMathe));
-      }
-      teile.push(legende);
-    } else {
-      const reihe = el("div", { class: "kaertchen-reihe" });
-      for (const [b, id] of Object.entries(et.optionen)) {
-        const nr = task.type === "ordering" ? zu.wahl.indexOf(b) + 1 : 0;
-        reihe.append(kaertchenKnopf(b, labelZu(task.options, id), zu.wahl.includes(b), tippen(b), nr || null));
-      }
-      teile.push(reihe);
     }
     const abgebenKnopf = el("button", {
       type: "button", id: "kaertchen-abgeben", class: "haupt-knopf", text: TEXT.kaertchenAbgeben,
@@ -732,11 +662,8 @@ function kaertchenAktualisieren() {
     });
     abgebenKnopf.dataset.fokus = "abgeben";
     teile.push(abgebenKnopf);
-    // Jeder Tipp baut die Knöpfe neu: den fokussierten Knopf merken und danach wieder fokussieren.
-    const fokus = box.contains(document.activeElement) ? document.activeElement?.dataset?.fokus : null;
-    box.replaceChildren(...teile);
+    mitFokusErsetzen(box, teile);
     box.dataset.plan = plan;
-    fokusZiel(box.querySelectorAll("button"), fokus)?.focus();
   }
   // `sperren` setzt alle Knöpfe der Karte; hier gilt wieder der echte Stand.
   const abgeben = document.getElementById("kaertchen-abgeben");
@@ -779,15 +706,6 @@ async function kaertchenAbgeben() {
   kaertchenAktualisieren();
 }
 
-// Das Bild der Aufgabe steht auf der Fläche; die Karte nennt Urheber und Lizenz und führt zur Dateiseite.
-function bildquelleZeile(task) {
-  const quelle = bildquelleAus(task);
-  if (!quelle) return null;
-  return el("p", { class: "hinweistext bildquelle" }, quelle.text,
-    quelle.href ? " " : null,
-    quelle.href ? el("a", { href: quelle.href, target: "_blank", rel: "noopener noreferrer", text: "(Quelle)" }) : null);
-}
-
 function karteAufgabe() {
   const t = z.turn;
   // Listenkurs: die Karte gilt der gewählten Aufgabe (Antwortfeld für Typ `code`, `{nummer, answer}`).
@@ -812,7 +730,9 @@ function karteAufgabe() {
     // Alles andere wird auf der Fläche beantwortet; Abgeben, Passt usw. sitzen in der Leiste über der Fläche.
     $("karte").replaceChildren(...ohneLeere(
       setzeText(el("p", { class: "aufgabe" }), task.prompt, math),
-      fallBlock(task, math),
+      antwortzeileBlock(task, umgebung()),
+      fallBlock(task, umgebung()),
+      // Das Bild der Aufgabe steht auf der Fläche; die Karte nennt Urheber und Lizenz.
       bildquelleZeile(task),
       el("p", { class: "hinweistext", text: TEXT.aufFlaeche }),
       KAERTCHEN_TYPEN.has(task.type) ? el("section", { id: "kaertchen", class: "kaertchen", "aria-label": "Kärtchen" }) : null,
@@ -840,7 +760,7 @@ function karteAufgabe() {
     onclick: () => void codeAusfuehren(task, sprache.value, feld.value, { knopf: starten, ausgabe, frage, bilder }) });
   const form = el("form", { novalidate: false },
     setzeText(el("p", { class: "aufgabe" }), task.prompt, math),
-    fallBlock(task, math),
+    fallBlock(task, umgebung()),
     el("div", {}, feld, el("p", { class: "hinweistext", text: TEXT.rechnen })),
     el("div", { class: "code-lauf" }, sprache, starten),
     el("p", { class: "hinweistext", text: TEXT.codeLauf }),

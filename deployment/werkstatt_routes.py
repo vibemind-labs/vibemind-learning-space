@@ -44,6 +44,7 @@ from spaces.learning.services.course_factory.learnhouse_gateway import (
     build_learnhouse_http_gateway,
 )
 from spaces.learning.services.course_factory.repository import SourceProvenance
+from spaces.learning.services.werkstatt.befunde import aktuelle_befunde, quellen_lesen
 from spaces.learning.services.werkstatt.freigabe import (
     freigabe_ausfuehren,
     freigabe_vorbereiten,
@@ -54,7 +55,9 @@ from spaces.learning.services.werkstatt.inhalt import Fach, fach_aus, fassungs_a
 from spaces.learning.services.werkstatt.katalog import WerkstattKatalog
 from spaces.learning.services.werkstatt.models import WerkstattAufgabe
 from spaces.learning.services.werkstatt.pruefung import (
+    Befund,
     aufgabe_pruefen,
+    mit_grund,
     pruefer_befunde_behalten,
     quellen_aufloesen,
 )
@@ -434,25 +437,32 @@ def aufgabe_aendern(
     context.require(ROLE_AUTHOR)
     aufgabe = _aufgabe(task_id, schreibend=True)
     store = _runtime().store
-    neueste = store.neueste(task_id)
+    alle = store.fassungen(task_id)
+    neueste = alle[-1] if alle else None
     if (neueste["number"] if neueste else None) != body.based_on:
         return _konflikt(context, neueste or {})
     alt = neueste["content"] if neueste else None
     try:
         inhalt = inhalt_lesen({**(alt or {}), **body.felder})
     except ValidationError as error:
-        raise _fehler(_UNPROCESSABLE, "inhalt_ungueltig", "Der Inhalt der Aufgabe ist ungueltig") from error
+        raise _fehler(
+            _UNPROCESSABLE, "inhalt_ungueltig", mit_grund("Der Inhalt der Aufgabe ist ungueltig.", error)
+        ) from error
     kurs = store.kurs(aufgabe.course_id)
     katalog = _katalog(kurs)
     # Raw S1 keys must not count as cited: resolve them against the catalog first.
     inhalt, _ = quellen_aufloesen(inhalt, katalog.model_refs, course_id=aufgabe.course_id)
     neu = inhalt.model_dump(mode="json")
+    vorherige: list[Befund] = []
+    if neueste is not None and "testlauf" in body.felder:
+        # Only the models' findings can stay, and they do not depend on the sources.
+        vorherige = aktuelle_befunde(neueste, alle[:-1], fach=_fach(kurs), quellen=None)
     try:
         return store.fassung_anlegen(
             task_id, content=neu, based_on=body.based_on, author_ref=autor, reason=body.reason,
             art=fassungs_art(alt, neu),
             findings=pruefer_befunde_behalten(
-                body.felder, (neueste or {}).get("findings") or [],
+                body.felder, vorherige,
                 list(aufgabe_pruefen(inhalt, sources=katalog.snapshots, fach=_fach(kurs))),
             ),
         )
@@ -488,7 +498,10 @@ def vorschau(task_id: str, context: Context, fassung: int | None = None) -> dict
         gewaehlt = next((f for f in alle if f["number"] == fassung), None)
     if gewaehlt is None:
         raise _fehler(status.HTTP_404_NOT_FOUND, "fassung_unbekannt", "Fassung nicht gefunden")
-    return {"number": gewaehlt["number"], **vorschau_bauen(gewaehlt["content"])}
+    try:
+        return {"number": gewaehlt["number"], **vorschau_bauen(gewaehlt["content"])}
+    except ValidationError as error:
+        raise _fehler(_UNPROCESSABLE, "inhalt_ungueltig", "Der Inhalt der Aufgabe ist ungueltig") from error
 
 
 @router.post("/aufgaben/{task_id}/zurueckholen", response_model=None)
@@ -496,13 +509,33 @@ def zurueckholen(
     task_id: str, body: Zurueckholen, context: Context, autor: Autor
 ) -> dict[str, Any] | JSONResponse:
     context.require(ROLE_AUTHOR)
-    _aufgabe(task_id)
+    aufgabe = _aufgabe(task_id)
+    runtime = _runtime()
+    alle = runtime.store.fassungen(task_id)
+    alt = next((f for f in alle if f["number"] == body.number), None)
+    if alt is None:
+        raise _fehler(status.HTTP_404_NOT_FOUND, "fassung_unbekannt", "Fassung nicht gefunden")
+    kurs = runtime.store.kurs(aufgabe.course_id)
+    # Checked as the version it is about to become: the same content, brought back.
+    findings = aktuelle_befunde(
+        {**alt, "art": "zurueckgeholt"}, alle, fach=_fach(kurs),
+        quellen=quellen_lesen(runtime.session_factory, kurs),
+    )
     try:
-        return _runtime().store.zurueckholen(task_id, body.number, author_ref=autor)
+        return runtime.store.zurueckholen(
+            task_id, body.number, author_ref=autor, findings=findings
+        )
     except LookupError as error:
         raise _fehler(status.HTTP_404_NOT_FOUND, "fassung_unbekannt", "Fassung nicht gefunden") from error
     except WerkstattKonflikt as konflikt:
         return _konflikt(context, konflikt.neueste)
+    except ValueError as error:
+        if str(error) != "wird_gebaut":
+            raise
+        raise _fehler(
+            status.HTTP_409_CONFLICT, "wird_gebaut",
+            "Die Aufgabe wird gerade gebaut, bitte erst zurueckholen, wenn der Auftrag fertig ist",
+        ) from error
 
 
 # jobs
@@ -529,6 +562,10 @@ _FREIGABE_FEHLER = {
     "learnhouse_stand_veraltet": (
         status.HTTP_409_CONFLICT, "Der Kurs wurde in LearnHouse seit dem Vorbereiten geaendert",
     ),
+    "fach_geaendert": (
+        status.HTTP_409_CONFLICT,
+        "Das Fach des Kurses wurde seit dem Vorbereiten geaendert, bitte neu vorbereiten",
+    ),
     "nichts_zu_veroeffentlichen": (
         status.HTTP_409_CONFLICT, "Seit der letzten Freigabe hat sich nichts geaendert",
     ),
@@ -537,6 +574,10 @@ _FREIGABE_FEHLER = {
         status.HTTP_409_CONFLICT, "Eine freigegebene Fassung fehlt, bitte neu vorbereiten",
     ),
     "freigabe_blockiert": (_UNPROCESSABLE, "Die Freigabe ist durch Befunde blockiert"),
+    "pruefung_nicht_moeglich": (
+        status.HTTP_503_SERVICE_UNAVAILABLE,
+        "Mindestens eine Aufgabe liess sich gerade nicht nachrechnen, bitte gleich erneut versuchen",
+    ),
 }
 
 
@@ -573,6 +614,7 @@ def _learnhouse_revision(gateway: Any, course_id: str, context: VibeMindRequestC
 
 def _freigabe_sicht(freigabe: dict[str, Any]) -> dict[str, Any]:
     sicht = {k: v for k, v in freigabe.items() if k != "manifest"}
+    sicht["vergleich"] = {k: v for k, v in freigabe["vergleich"].items() if k != "fach"}
     sicht["blockiert"] = any(b.get("blockierend") for b in freigabe["befunde"])
     return sicht
 
@@ -598,6 +640,7 @@ def freigabe_anfordern(
     try:
         vorbereitet = freigabe_vorbereiten(
             runtime.store, course_id, autor=autor, learnhouse_revision=revision, entwurf=entwurf,
+            quellen=quellen_lesen(runtime.session_factory, kurs),
             neu_ausliefern=bool(body and body.neu_ausliefern),
         )
     except ValueError as error:
@@ -640,6 +683,9 @@ def freigeben(freigabe_id: str, body: Freigeben, context: Context) -> dict[str, 
         ergebnis = asyncio.run(freigabe_ausfuehren(
             runtime.store, gateway, freigabe_id, approval_ref=body.approval_ref,
             learnhouse_revision=revision, katalog=WerkstattKatalog(runtime.session_factory),
+            quellen=quellen_lesen(
+                runtime.session_factory, runtime.store.kurs(freigabe["course_id"])
+            ),
         ))
     except LearnHouseGatewayError as error:
         raise _gateway_fehler(error) from error

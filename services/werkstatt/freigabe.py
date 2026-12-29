@@ -6,6 +6,7 @@ Nothing here calls a model. `freigabe_vorbereiten` only reads the Werkstatt and 
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -25,15 +26,24 @@ from spaces.learning.services.course_factory.quality_gate import (
 )
 from spaces.learning.services.course_factory.schemas import CourseDraft
 from spaces.learning.services.evaluation.code_tests import ERLAUBNIS_WORT, regeln_lesen
+from spaces.learning.services.werkstatt.befunde import Quellen, befunde_je_aufgabe, blockierende
 from spaces.learning.services.werkstatt.formeltext import klartext
-from spaces.learning.services.werkstatt.inhalt import Code, Fall, Offen, Quiz, _loesung, inhalt_lesen
-from spaces.learning.services.werkstatt.pruefung import _TEXTE, _als_aktivitaet, _als_lektion, _befund, code_testlauf_codes
+from spaces.learning.services.werkstatt.inhalt import (
+    Code,
+    Fach,
+    Fall,
+    Offen,
+    Quiz,
+    _loesung,
+    fach_aus,
+    inhalt_hash,
+    inhalt_lesen,
+)
+from spaces.learning.services.werkstatt.pruefung import _TEXTE, _als_aktivitaet, _als_lektion, mit_grund
 from spaces.learning.services.werkstatt.store import WerkstattStore
+from spaces.learning.services.werkstatt.uebernahme import kapitel_zuordnen, lektionsabschnitt
 
 logger = logging.getLogger(__name__)
-
-# Findings that remind but do not hold a release back.
-_NICHT_BLOCKIEREND = frozenset({"rubric_scale_inconsistent", "lesson_body_thin"})
 
 # In the Werkstatt only a mixed form of address holds a release back; the other course-wide
 # rules are hints (the factory's own gate is unchanged).
@@ -97,10 +107,12 @@ def loesung_hash(content: dict[str, Any]) -> str:
     return hashlib.sha256(roh.encode("utf-8")).hexdigest()
 
 
-def inhalt_hash(content: dict[str, Any]) -> str:
-    """sha256 over the whole canonical content: equal means the very same task text and solution."""
-    roh = json.dumps(content, sort_keys=True, ensure_ascii=False)
-    return hashlib.sha256(roh.encode("utf-8")).hexdigest()
+def _loesung_hash_frueher(content: dict[str, Any]) -> str:
+    """Of a version from before: empty, so equal to none, if today's schema no longer reads it."""
+    try:
+        return loesung_hash(content)
+    except ValidationError:
+        return ""
 
 
 def _eintrag(aufgabe: dict[str, Any], fassung_alt: int | None, fassung_neu: int | None) -> dict[str, Any]:
@@ -114,13 +126,16 @@ def _schluessel(
     content: dict[str, Any], aufgaben_key: str | None, lektion_key: str | None
 ) -> list[dict[str, str]]:
     """The LearnHouse entries a released task content stands for: its lesson (if it carries
-    one), then the task, as `{key, art, titel}`. A missing key contributes nothing."""
-    inhalt = inhalt_lesen(content)
+    one), then the task, as `{key, art, titel}`. A missing key contributes nothing.
+
+    Read without the schema: what went online stays there even if the schema is stricter now."""
+    lektion = content.get("lektion")
     eintraege = []
-    if inhalt.lektion is not None and lektion_key:
-        eintraege.append({"key": lektion_key, "art": "lesson", "titel": inhalt.lektion.title})
+    if lektion is not None and lektion_key:
+        titel = lektion.get("title") if isinstance(lektion, dict) else None
+        eintraege.append({"key": lektion_key, "art": "lesson", "titel": str(titel or "")})
     if aufgaben_key:
-        eintraege.append({"key": aufgaben_key, "art": "task", "titel": inhalt.prompt[:120]})
+        eintraege.append({"key": aufgaben_key, "art": "task", "titel": str(content.get("prompt") or "")[:120]})
     return eintraege
 
 
@@ -143,7 +158,7 @@ def _vorher_uebernommen(
     for task_id, f in ersten.items():
         a = aufgaben[task_id]
         vorher.append({
-            "task_id": task_id, "fassung": f["number"], "loesung_hash": loesung_hash(f["content"]),
+            "task_id": task_id, "fassung": f["number"], "loesung_hash": _loesung_hash_frueher(f["content"]),
             "inhalt_hash": inhalt_hash(f["content"]), "kapitel": a["chapter_title"],
             "schluessel": _schluessel(f["content"], a["herkunft_key"], a["lektion_herkunft_key"]),
         })
@@ -162,12 +177,13 @@ def _offline(vorher: list[dict[str, Any]], jetzt: set[str]) -> list[dict[str, st
 
 def _zusammengefuehrt(
     entwurf: Callable[[], CourseDraft] | None, aufgaben: dict[str, dict[str, Any]],
-    ausser: set[str], befunde: list[dict[str, Any]],
+    ersten: dict[str, dict[str, Any]], ausser: set[str], befunde: list[dict[str, Any]],
 ) -> list[dict[str, str]]:
     """Lessons 2..n of the chapters whose lessons were joined into one section at takeover.
 
     They are still published as factory activities until the first release removes them; an
-    unreadable draft only adds a hint (they then stay online)."""
+    unreadable draft only adds a hint (they then stay online). A lesson its chapter does not list
+    goes only if its text is in Fassung 1: earlier takeovers left it out."""
     try:
         if entwurf is None:
             raise LookupError("kein_entwurf")
@@ -183,15 +199,20 @@ def _zusammengefuehrt(
                     "bleiben deshalb zusätzlich online.",
         })
         return []
-    titel = {e.lesson_id: e.title for e in draft.lessons}
+    lektionen = {e.lesson_id: e for e in draft.lessons}
+    gelistet = {i for c in draft.chapters for i in c.lesson_ids}
+    zuordnung = kapitel_zuordnen(draft)
     raus: list[dict[str, str]] = []
-    for a in aufgaben.values():
+    for task_id, a in aufgaben.items():
         traeger = a.get("lektion_herkunft_key")
-        kapitel = next((c for c in draft.chapters if traeger and traeger in c.lesson_ids), None)
+        kapitel = next((c for c in zuordnung if traeger and traeger in c.lesson_ids), None)
+        uebernommen = (ersten.get(task_id, {}).get("content", {}).get("lektion") or {}).get("body", "")
         for lesson_id in kapitel.lesson_ids if kapitel else []:
-            if (lesson_id != traeger and lesson_id in titel and lesson_id not in ausser
+            lektion = lektionen.get(lesson_id)
+            if (lektion is not None and lesson_id != traeger and lesson_id not in ausser
+                    and (lesson_id in gelistet or lektionsabschnitt(lektion) in uebernommen)
                     and all(r["key"] != lesson_id for r in raus)):
-                raus.append({"key": lesson_id, "art": "lesson", "titel": titel[lesson_id]})
+                raus.append({"key": lesson_id, "art": "lesson", "titel": lektion.title})
     return raus
 
 
@@ -248,24 +269,35 @@ def _vergleichen(
 
 def freigabe_vorbereiten(
     store: WerkstattStore, course_id: str, *, autor: str, learnhouse_revision: int,
-    entwurf: Callable[[], CourseDraft] | None = None, neu_ausliefern: bool = False,
+    quellen: Quellen | None, entwurf: Callable[[], CourseDraft] | None = None,
+    neu_ausliefern: bool = False,
 ) -> dict[str, Any]:
     """Compare with the last release, or, before the first one, with the taken-over Fassungen.
 
     `vergleich.offline` lists the LearnHouse entries that go offline (not blocking);
     `vergleich.zusammengefuehrt`, on the first release of a taken-over course, the lessons
     joined into one section at takeover, read from the published draft via `entwurf`.
+    The tasks are checked anew against `quellen`; their stored findings do not decide.
     With `neu_ausliefern`, a course with nothing changed is still releasable: the comparison
     carries `neu_ausliefern`, so the unchanged state is written again (new presentation only).
-    It has no effect when anything changed, and findings still block."""
+    It has no effect when anything changed, and findings still block.
+    The course's fach is stored with the comparison but not part of the answer."""
     kurs = store.kurs(course_id)
     regeln = regeln_lesen(kurs.get("code_regeln"))
     aufgaben = {a["task_id"]: a for a in store.aufgaben_alle(course_id)}
+    fassungen = {task_id: store.fassungen(task_id) for task_id in aufgaben}
     ersten = {
         task_id: f
-        for task_id in aufgaben
-        if (f := next((f for f in store.fassungen(task_id) if f["art"] == "uebernommen"), None))
+        for task_id, alle in fassungen.items()
+        if (f := next((f for f in alle if f["art"] == "uebernommen"), None))
     }
+    aktuell = befunde_je_aufgabe(
+        {
+            a["task_id"]: (alle[-1], alle[:-1])
+            for a in kurs["aufgaben"] if (alle := fassungen[a["task_id"]])
+        },
+        fach=fach_aus(kurs), quellen=quellen,
+    )
     befunde: list[dict[str, Any]] = []
     manifest: list[dict[str, Any]] = []
     jetzt: set[str] = set()
@@ -273,7 +305,7 @@ def freigabe_vorbereiten(
     lektionen: list[LektionsSicht] = []
     texte_je_aufgabe: dict[str, list[str]] = {}
     for a in kurs["aufgaben"]:
-        neueste = store.neueste(a["task_id"])
+        neueste = fassungen[a["task_id"]][-1] if fassungen[a["task_id"]] else None
         if neueste is None:
             befunde.append({
                 "code": "aufgabe_ohne_fassung", "task_id": a["task_id"], "blockierend": True,
@@ -283,10 +315,13 @@ def freigabe_vorbereiten(
         try:
             inhalt = inhalt_lesen(neueste["content"])
             hash_ = loesung_hash(neueste["content"])
-        except ValidationError:
+        except ValidationError as error:
             befunde.append({
                 "code": "aufgabe_mit_befunden", "task_id": a["task_id"], "blockierend": True,
-                "text": f"Der Inhalt der Aufgabe „{a['summary']}“ ist ungültig und kann nicht veröffentlicht werden.",
+                "text": mit_grund(
+                    f"Der Inhalt der Aufgabe „{a['summary']}“ ist ungültig und kann nicht veröffentlicht werden.",
+                    error,
+                ),
             })
             continue
         aufgaben_key, lektion_key = werkstatt_schluessel(a)
@@ -310,12 +345,8 @@ def freigabe_vorbereiten(
                 "text": f"Die Aufgabe „{a['summary']}“ trägt ein KI-erzeugtes Bild; bitte in der Vorschau "
                         "ansehen, ob es zeigt, was die Aufgabe beschreibt.",
             })
-        blockierend = [f for f in neueste["findings"] if f.get("code") not in _NICHT_BLOCKIEREND]
+        blockierend = blockierende(aktuell[a["task_id"]])
         if isinstance(inhalt, Code):
-            # Recomputed from the content: a version brought back carries no stored findings, and
-            # an unchecked reference solution must never be released.
-            bekannt = {f.get("code") for f in blockierend}
-            blockierend += [_befund(c) for c in code_testlauf_codes(inhalt) if c not in bekannt]
             verboten = [e for e in inhalt.erlaubnisse if regeln.get(e) == "nie"]
             if verboten:
                 # The reference solution ran with these; without them the task may be unsolvable.
@@ -326,7 +357,7 @@ def freigabe_vorbereiten(
                             + "); bitte die Aufgabe oder die Kursregel ändern.",
                 })
         if blockierend:
-            texte = " ".join(str(f.get("text") or f.get("code", "")) for f in blockierend)
+            texte = " ".join(f["text"] or f["code"] for f in blockierend)
             befunde.append({
                 "code": "aufgabe_mit_befunden", "task_id": a["task_id"], "blockierend": True,
                 "text": f"Die Aufgabe „{a['summary']}“ hat offene Befunde: {texte}",
@@ -372,7 +403,7 @@ def freigabe_vorbereiten(
     if letzte is None and any(a["lektion_herkunft_key"] for a in aufgaben.values()):
         # Only before the first release: afterwards those lessons are already offline.
         vergleich["zusammengefuehrt"] = _zusammengefuehrt(
-            entwurf, aufgaben, jetzt | {o["key"] for o in vergleich["offline"]}, befunde
+            entwurf, aufgaben, ersten, jetzt | {o["key"] for o in vergleich["offline"]}, befunde
         )
     # The rule list for programming tasks travels with the release: what is shown here is what
     # gets delivered, and a changed list alone is something to release.
@@ -387,7 +418,7 @@ def freigabe_vorbereiten(
         vergleich["neu_ausliefern"] = True
         nichts = False
     angelegt = store.freigabe_anlegen(
-        course_id, manifest=manifest, vergleich=vergleich, befunde=befunde,
+        course_id, manifest=manifest, vergleich={**vergleich, "fach": fach_aus(kurs)}, befunde=befunde,
         learnhouse_revision_vorher=learnhouse_revision, autor=autor,
     )
     return {
@@ -415,15 +446,24 @@ class _Katalog(Protocol):
     ) -> dict[str, Any]: ...
 
 
-def _ist_mathe(store: WerkstattStore, course_id: str) -> bool:
-    return store.kurs(course_id).get("fach") == "mathe"
+def _fach_der_freigabe(store: WerkstattStore, freigabe: dict[str, Any]) -> Fach:
+    """The fach the release was prepared with; older requests do not name one: the course's."""
+    if "fach" in freigabe["vergleich"]:
+        return fach_aus(freigabe["vergleich"])
+    return fach_aus(store.kurs(freigabe["course_id"]))
+
+
+def _fassung_mit_frueheren(
+    store: WerkstattStore, task_id: str, number: int
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    bis = [f for f in store.fassungen(task_id) if f["number"] <= number]
+    if not bis or bis[-1]["number"] != number:
+        raise ValueError("manifest_fassung_fehlt")
+    return bis[-1], bis[:-1]
 
 
 def _fassungs_inhalt(store: WerkstattStore, task_id: str, number: int) -> dict[str, Any]:
-    fassung = next((f for f in store.fassungen(task_id) if f["number"] == number), None)
-    if fassung is None:
-        raise ValueError("manifest_fassung_fehlt")
-    return fassung["content"]
+    return _fassung_mit_frueheren(store, task_id, number)[0]["content"]
 
 
 _TITEL_LAENGE = 120
@@ -487,7 +527,7 @@ def _uebernommen(store: WerkstattStore, course_id: str) -> list[dict[str, Any]]:
         if f is not None:
             eintraege.append({
                 "task_id": a["task_id"], "fassung": f["number"],
-                "loesung_hash": loesung_hash(f["content"]), "content": f["content"],
+                "loesung_hash": _loesung_hash_frueher(f["content"]), "content": f["content"],
             })
     return eintraege
 
@@ -510,8 +550,8 @@ def _katalog_projizieren(
             None,
         )
         vorher = _mit_inhalt(store, passend["manifest"]) if passend else _uebernommen(store, course_id)
-    fach = "mathe" if _ist_mathe(store, course_id) else "terminal"
-    # The rules as shown at this release, not the course's current ones.
+    # Fach and rules as shown at this release, not the course's current ones.
+    fach = "mathe" if _fach_der_freigabe(store, freigabe) == "mathe" else "terminal"
     regeln = regeln_lesen(freigabe["vergleich"].get("code_regeln"))
     return katalog.projizieren(
         course_id, revision, _mit_inhalt(store, freigabe["manifest"]), vorher_revision,
@@ -549,14 +589,20 @@ def katalog_nachholen(store: WerkstattStore, katalog: _Katalog, course_id: str) 
 
 async def freigabe_ausfuehren(
     store: WerkstattStore, gateway: _StandSchreiber, freigabe_id: str, *,
-    approval_ref: str, learnhouse_revision: int, katalog: _Katalog | None = None,
+    approval_ref: str, learnhouse_revision: int, quellen: Quellen | None,
+    katalog: _Katalog | None = None,
 ) -> dict[str, Any]:
-    """Write the approved manifest into LearnHouse. All checks run before the first write.
+    """Write the approved manifest into LearnHouse. All checks run before the first write, and
+    the manifest's versions are checked anew: the request may be older than a rule or a change of
+    the course's sources (`quellen`). If the course got another fach since, it is refused: that
+    would release something else than what was shown.
 
     On a gateway error the release stays `angefordert`. If LearnHouse already stands one
     revision further (the answer to our own write may have been lost), the very same write is
     sent again with the old expected revision: LearnHouse answers a known `freigabe_id` with
     the stored result, and refuses with `revision_conflict` if someone else moved the course.
+    That repeat is not checked anew and keeps the fach it was prepared with, or LearnHouse could
+    keep a state never recorded here.
     With `katalog`, the practice catalog of the new revision is projected afterwards; a catalog
     failure is logged and reported as `katalog_fehler`, it never undoes the release. No model
     is called."""
@@ -574,7 +620,21 @@ async def freigabe_ausfuehren(
         and not any(vergleich.get(k) for k in _AENDERUNGEN)
     ):
         raise ValueError("nichts_zu_veroeffentlichen")
-    mathe = _ist_mathe(store, freigabe["course_id"])
+    fach = _fach_der_freigabe(store, freigabe)
+    if learnhouse_revision == vorher:
+        if fach != fach_aus(store.kurs(freigabe["course_id"])):
+            raise ValueError("fach_geaendert")
+        fassungen = {
+            m["task_id"]: _fassung_mit_frueheren(store, m["task_id"], m["fassung"])
+            for m in freigabe["manifest"]
+        }
+        befunde = await asyncio.to_thread(befunde_je_aufgabe, fassungen, fach=fach, quellen=quellen)
+        sperren = {b["code"] for je_aufgabe in befunde.values() for b in blockierende(je_aufgabe)}
+        if sperren == {"pruefung_nicht_moeglich"}:
+            raise ValueError("pruefung_nicht_moeglich")  # nothing wrong found: worth another try
+        if sperren:
+            raise ValueError("freigabe_blockiert")
+    mathe = fach == "mathe"
     kapitel = _kapitel_aus_manifest(store, freigabe["manifest"], mathe=mathe)
     entfernen = list(dict.fromkeys(
         e["key"] for k in ("offline", "zusammengefuehrt") for e in vergleich.get(k) or []
