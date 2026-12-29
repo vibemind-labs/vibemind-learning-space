@@ -251,3 +251,11 @@ def test_display_says_so_when_no_browser_could_be_opened(
     monkeypatch.setattr(werkzeuge, "_browser_oeffnen", lambda url: False)
     daten = _display()
     assert "nicht geoeffnet" in daten["freigabe"]
+
+
+def test_display_record_names_the_course_for_the_page_only(fake: Fake) -> None:
+    daten = _display()
+    anzeige = werkzeuge._freigaben.holen(OPENED[-1].rsplit("/", 1)[1])
+    # The page looks the visibility up by this id; the model's answer stays as it was.
+    assert anzeige.inhalt["course_id"] == COURSE
+    assert "course_id" not in daten

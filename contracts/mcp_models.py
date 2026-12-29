@@ -26,6 +26,8 @@ _FORBIDDEN_KEYS = frozenset(
         "path",
     }
 )
+# Who may see a course; a new course without the choice gets LearnHouse's default.
+SICHTBARKEITEN = ("alle", "bestimmte")
 _WINDOWS_PATH = re.compile(r"^[A-Za-z]:[\\/]")
 
 
@@ -90,6 +92,12 @@ class EventEnvelopeV1(ContractModel):
             and self.confirmation is None
         ):
             raise ValueError("canvas submission requires confirmation")
+        if (
+            self.event_type is LearningEventType.COURSE_CREATE
+            and "sichtbarkeit" in self.payload
+            and self.payload["sichtbarkeit"] not in SICHTBARKEITEN
+        ):
+            raise ValueError("course visibility must be 'alle' or 'bestimmte'")
         _assert_public_value(self.payload)
         return self
 

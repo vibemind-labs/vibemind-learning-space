@@ -63,6 +63,8 @@ ROLE_AUTHOR = "learning.author"
 ROLE_REVIEWER = "learning.reviewer"
 ROLE_PUBLISHER = "learning.publisher"
 _REVIEW_READY = "review_ready"
+# The approval page waits this long at most; then it opens without the visibility.
+_SICHTBARKEIT_TIMEOUT_SECONDS = 5.0
 
 # Module-level so tests can swap in a store with a fake clock.
 _freigaben = FreigabeStore()
@@ -337,7 +339,10 @@ def _anzeigen(client: LearningClient, job_id: str) -> dict[str, Any]:
         "revision": revision,
         "kurs_revision": kurs_revision,
     }
-    anzeige = _freigaben.merken(job_id, revision, kurs_revision, inhalt)
+    # The page looks up the course's visibility by its id; the model's answer does not need it.
+    anzeige = _freigaben.merken(
+        job_id, revision, kurs_revision, {**inhalt, "course_id": job["course_id"]}
+    )
     # The secret goes only to the browser on this machine, never into the model's output:
     # whoever knows it can publish, and the model or its container could send HTTP.
     geoeffnet = _browser_oeffnen(freigabe_link(anzeige.geheimnis))
@@ -375,6 +380,26 @@ def _kurstitel(course: dict[str, Any]) -> str | None:
         kurs = kurs["course"]
     titel = kurs.get("title") if isinstance(kurs, dict) else None
     return titel if isinstance(titel, str) else None
+
+
+def kurs_sichtbarkeit(course_id: str) -> dict[str, Any]:
+    """Who can see the course, for the approval page (not a model tool): ``sichtbarkeit`` is
+    "alle", "bestimmte" or None (no entry). ``ok`` is False when LearnHouse does not answer or
+    is too old to say."""
+
+    def act(client: LearningClient) -> dict[str, Any]:
+        data = client.get(
+            f"/courses/{_uuid(course_id)}", roles=ROLE_AUTHOR,
+            timeout=_SICHTBARKEIT_TIMEOUT_SECONDS,
+        )
+        # Nested like in _kurstitel: {"course": {"course": {...}}}.
+        kurs = data.get("course")
+        kurs = kurs.get("course") if isinstance(kurs, dict) else None
+        if not isinstance(kurs, dict):
+            raise KeyError("course")
+        return {"sichtbarkeit": kurs["sichtbarkeit"]}
+
+    return _run(act)
 
 
 def _kapitel(entwurf: object) -> list[dict[str, Any]] | None:

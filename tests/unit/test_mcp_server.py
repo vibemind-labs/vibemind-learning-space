@@ -118,3 +118,31 @@ def test_publish_without_confirmation_is_rejected_before_dispatch() -> None:
 
     assert response["result"]["isError"] is True
     assert _payload(response)["error"] == "invalid_arguments"
+
+
+def test_course_create_names_the_visibility_choice_in_its_schema() -> None:
+    listed = server.handle_message({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+    payload = {
+        tool["name"]: tool["inputSchema"]["properties"]["payload"]
+        for tool in listed["result"]["tools"]
+    }
+
+    assert payload["learning_course_create"]["properties"]["sichtbarkeit"]["enum"] == [
+        "alle", "bestimmte",
+    ]
+    assert all("properties" not in p for name, p in payload.items() if name != "learning_course_create")
+
+
+@pytest.mark.parametrize("wert", ["public", "", None, True, ["alle"]])
+def test_course_create_rejects_an_unknown_visibility_before_dispatch(wert: object) -> None:
+    response = _call(
+        "learning_course_create",
+        _event(
+            "learning.course.create",
+            idempotency_key="create-2",
+            payload={"title": "AI Safety", "sichtbarkeit": wert},
+        ),
+    )
+
+    assert response["result"]["isError"] is True
+    assert _payload(response)["error"] == "invalid_arguments"

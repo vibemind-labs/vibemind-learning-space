@@ -23,7 +23,7 @@ from spaces.learning.services.notizen.store import NoteStore
 from spaces.learning.services.zeichnen.link import drawing_url
 from spaces.learning.bridge.penecho_client import PenEchoClient
 from spaces.learning.contracts.events import EVENT_TOOL_MAP, LearningToolName
-from spaces.learning.contracts.mcp_models import EventEnvelopeV1, ToolRequestV1
+from spaces.learning.contracts.mcp_models import SICHTBARKEITEN, EventEnvelopeV1, ToolRequestV1
 from spaces.learning.mcp.tools.courses import build_course_gateways
 from spaces.learning.mcp.tools.navigation import build_navigation_gateways
 from spaces.learning.mcp.tools.generation import build_generation_gateways
@@ -73,6 +73,18 @@ _EVENT_BY_TOOL = {tool: event for event, tool in EVENT_TOOL_MAP.items()}
 def _tool_schema(tool: LearningToolName) -> dict[str, Any]:
     schema = EventEnvelopeV1.model_json_schema()
     schema["properties"]["event_type"] = {"const": _EVENT_BY_TOOL[tool].value}
+    if tool is LearningToolName.COURSE_CREATE:
+        schema["properties"]["payload"]["properties"] = {
+            "sichtbarkeit": {
+                "type": "string",
+                "enum": list(SICHTBARKEITEN),
+                "description": (
+                    "Optional. Who can see the course once it is published: 'alle' (everyone in "
+                    "VibeMind, the default) or 'bestimmte' (only certain people; "
+                    "without a group on the course that is every member of its organisation)."
+                ),
+            }
+        }
     return schema
 
 

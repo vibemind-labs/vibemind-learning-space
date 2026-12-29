@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from uuid import UUID, uuid4
 
 import httpx
@@ -850,3 +851,77 @@ def test_service_source_import_accepts_only_web_or_staged_artifact_urls(
     else:
         with pytest.raises(LearnHouseMalformedResponse):
             client._operation_for(request)
+
+
+# Sichtbarkeit: sent on create only when chosen, handed on from every course answer that has it.
+
+_NEUER_KURS = {"org_id": 1, "title": "New", "description": "Course", "about": "About"}
+
+
+def _dienst_kurs(**felder: object) -> dict[str, object]:
+    return {
+        "course": {
+            "course_id": str(COURSE_ID), "title": "New", "description": "Course", "revision": 1,
+            "review_status": "pending", "published": False, **felder,
+        }
+    }
+
+
+def _dienst(antwort: dict[str, object], anfragen: list[httpx.Request]) -> LearnHouseClient:
+    def handler(request: httpx.Request) -> httpx.Response:
+        anfragen.append(request)
+        return httpx.Response(200, json=antwort)
+
+    return LearnHouseClient(
+        service_key="k" * 32, http_client=httpx.Client(transport=httpx.MockTransport(handler))
+    )
+
+
+@pytest.mark.parametrize("wahl", ["alle", "bestimmte"])
+def test_anlegen_reicht_die_gewaehlte_sichtbarkeit_weiter(wahl: str) -> None:
+    anfragen: list[httpx.Request] = []
+    outcome = _dienst(_dienst_kurs(sichtbarkeit=wahl), anfragen).execute(
+        _request(LearningEventType.COURSE_CREATE, payload={**_NEUER_KURS, "sichtbarkeit": wahl})
+    )
+    assert json.loads(anfragen[0].content) == {
+        "title": "New", "description": "Course", "about": "About", "sichtbarkeit": wahl,
+    }
+    assert outcome.result and outcome.result["course"]["sichtbarkeit"] == wahl
+
+
+def test_anlegen_ohne_wahl_schickt_das_feld_nicht() -> None:
+    anfragen: list[httpx.Request] = []
+    _dienst(_dienst_kurs(), anfragen).execute(
+        _request(LearningEventType.COURSE_CREATE, payload=dict(_NEUER_KURS))
+    )
+    assert json.loads(anfragen[0].content) == {"title": "New", "description": "Course", "about": "About"}
+
+
+def test_anlegen_ausserhalb_des_dienstwegs_verschluckt_die_wahl_nicht() -> None:
+    client = _client(httpx.MockTransport(lambda _: pytest.fail("no request expected")))
+    with pytest.raises(LearnHouseMalformedResponse, match="visibility"):
+        client.execute(
+            _request(LearningEventType.COURSE_CREATE,
+                     payload={**_NEUER_KURS, "sichtbarkeit": "bestimmte"})
+        )
+
+
+@pytest.mark.parametrize(
+    ("felder", "erwartet"),
+    [
+        ({"sichtbarkeit": "alle"}, {"sichtbarkeit": "alle"}),
+        ({"sichtbarkeit": "bestimmte"}, {"sichtbarkeit": "bestimmte"}),
+        ({"sichtbarkeit": None}, {"sichtbarkeit": None}),
+        ({}, {}),  # older LearnHouse
+        ({"sichtbarkeit": "geheim"}, {}),  # a value this version does not know
+    ],
+)
+def test_kurs_lesen_unterscheidet_kein_eintrag_von_unbekannt(
+    felder: dict[str, object], erwartet: dict[str, object]
+) -> None:
+    outcome = _dienst(_dienst_kurs(**felder), []).execute(
+        _request(LearningEventType.COURSE_OPEN, course_id=COURSE_ID)
+    )
+    assert outcome.state == "completed" and outcome.result
+    kurs = outcome.result["course"]
+    assert {k: v for k, v in kurs.items() if k == "sichtbarkeit"} == erwartet

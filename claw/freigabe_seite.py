@@ -8,10 +8,14 @@ Werkstatt releases (``art == "werkstatt"``) show the comparison with the last re
 findings; the button is only active when nothing blocks. With ``LEARNING_CLAW_FREIGABE_BASIS``
 the page also accepts exactly that https host and origin: ``tailscale serve`` forwards the
 phone's request from loopback, so the client check stays as it is.
+
+Above the button both kinds say who can see the course, read from LearnHouse when the page is
+opened. Without an answer the page says so; the button stays active.
 """
 
 from __future__ import annotations
 
+import asyncio
 import html
 import re
 from collections.abc import Awaitable, Callable
@@ -79,13 +83,15 @@ class FreigabeSeite:
         except FreigabeAbgelehnt as error:
             await _antwort(send, 410, "Freigabe nicht mehr gueltig", error.grund)
             return
+        # In a thread: LearnHouse may take seconds, and this process serves the tools as well.
+        sichtbar = await asyncio.to_thread(_sichtbarkeit, anzeige.inhalt)
         if anzeige.art == WERKSTATT:
             await _antwort(
-                send, 200, "Werkstatt-Stand freigeben?", _werkstatt_inhalt(anzeige.inhalt),
+                send, 200, "Werkstatt-Stand freigeben?", _werkstatt_inhalt(anzeige.inhalt) + sichtbar,
                 knopf=_freigebbar(anzeige.inhalt), knopf_text="Jetzt freigeben",
             )
             return
-        await _antwort(send, 200, "Kurs veroeffentlichen?", _inhalt(anzeige.inhalt), knopf=True)
+        await _antwort(send, 200, "Kurs veroeffentlichen?", _inhalt(anzeige.inhalt) + sichtbar, knopf=True)
 
     async def _veroeffentlichen(self, send: Send, geheimnis: str) -> None:
         try:
@@ -142,6 +148,24 @@ class FreigabeSeite:
                 "Katalog lässt sich nachholen.</p>"
             )
         await _antwort(send, 200, "Freigegeben", "".join(teile))
+
+
+_SICHTBAR_FUER = {
+    "alle": "Alle in VibeMind",
+    "bestimmte": "Nur bestimmte Personen",
+    None: "Wie bisher",
+}
+
+
+def _sichtbarkeit(inhalt: dict[str, Any]) -> str:
+    course_id = inhalt.get("course_id")
+    if course_id:
+        ergebnis = werkzeuge.kurs_sichtbarkeit(str(course_id))
+        if ergebnis["ok"]:
+            wert = ergebnis["daten"]["sichtbarkeit"]
+            if wert is None or isinstance(wert, str) and wert in _SICHTBAR_FUER:
+                return f"<p><strong>Sichtbar für: {_SICHTBAR_FUER[wert]}</strong></p>"
+    return "<p><strong>Sichtbarkeit nicht abrufbar</strong></p>"
 
 
 def _freigebbar(inhalt: dict[str, Any]) -> bool:

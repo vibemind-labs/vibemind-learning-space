@@ -90,9 +90,10 @@ class LearningClient:
         )
 
     def get(
-        self, path: str, *, roles: str, extra: dict[str, str] | None = None
+        self, path: str, *, roles: str, extra: dict[str, str] | None = None,
+        timeout: float | None = None,
     ) -> dict[str, Any]:
-        return self._request("GET", self.api_url + path, roles, extra=extra)
+        return self._request("GET", self.api_url + path, roles, extra=extra, timeout=timeout)
 
     def patch(
         self, path: str, body: dict[str, Any], *, roles: str, extra: dict[str, str] | None = None

@@ -12,7 +12,7 @@ import httpx
 
 from spaces.learning.bridge.dispatcher import ApplicationOutcomeV1
 from spaces.learning.contracts.events import LearningToolName
-from spaces.learning.contracts.mcp_models import ToolRequestV1
+from spaces.learning.contracts.mcp_models import SICHTBARKEITEN, ToolRequestV1
 from spaces.learning.contracts.outcomes import (
     AggregateRefV1,
     EvidenceRefV1,
@@ -597,6 +597,11 @@ class LearnHouseClient:
     def _course_create_payload(
         self, payload: Mapping[str, object]
     ) -> dict[str, object]:
+        if "sichtbarkeit" in payload:
+            # Only the Learning service route knows it; dropping it could open the course to all.
+            raise LearnHouseMalformedResponse(
+                "course visibility needs the LearnHouse Learning service"
+            )
         return {
             "org_id": self._integer(payload, "org_id"),
             "name": self._string(payload, "title"),
@@ -652,6 +657,12 @@ class LearnHouseClient:
                     "title": self._string(payload, "title"),
                     "description": self._string(payload, "description"),
                     "about": self._string(payload, "about"),
+                    # Only when chosen: an older LearnHouse does not know the field.
+                    **(
+                        {"sichtbarkeit": payload["sichtbarkeit"]}
+                        if "sichtbarkeit" in payload
+                        else {}
+                    ),
                 },
             )
         if tool is LearningToolName.COURSE_OPEN:
@@ -823,12 +834,17 @@ class LearnHouseClient:
         raise LearnHouseMalformedResponse("unsupported LearnHouse tool")
 
     def _service_course(self, value: Mapping[str, object]) -> dict[str, Any]:
-        return {
+        course: dict[str, Any] = {
             "course_id": self._uuid_from(value, "course_id"),
             "title": self._string(value, "title"),
             "description": self._string(value, "description"),
             "revision": self._revision(value),
         }
+        # None means "no entry"; the key stays away when LearnHouse does not say (older) or
+        # says something unknown.
+        if "sichtbarkeit" in value and value["sichtbarkeit"] in (None, *SICHTBARKEITEN):
+            course["sichtbarkeit"] = value["sichtbarkeit"]
+        return course
 
     @staticmethod
     def _service_error(status_code: int) -> ApplicationOutcomeV1:

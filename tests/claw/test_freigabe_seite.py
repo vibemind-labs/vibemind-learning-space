@@ -11,6 +11,7 @@ import pytest
 from spaces.learning.claw import server as server_module, werkzeuge
 from spaces.learning.claw.freigabe import FreigabeAbgelehnt, FreigabeStore
 from spaces.learning.claw.freigabe_seite import FreigabeSeite
+from spaces.learning.claw.learning_client import LearningClient
 from spaces.learning.claw.server import BearerAuth, FreigabeWeiche
 
 PORT = 8139
@@ -467,3 +468,95 @@ def test_werkstatt_seite_ohne_regelaenderung_nennt_keine_regeln(uhr) -> None:
         art="werkstatt",
     ).geheimnis
     assert "Regeln für Programmieraufgaben" not in _call("GET", f"/freigabe/{secret}").text
+
+
+# "Sichtbar für": read from LearnHouse when the page is opened; never holds a release up.
+
+KURS = "11111111-1111-4111-8111-111111111111"
+
+
+def _learning(monkeypatch: pytest.MonkeyPatch, antwort) -> list[httpx.Request]:
+    anfragen: list[httpx.Request] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        anfragen.append(request)
+        return antwort()
+
+    monkeypatch.setattr(
+        werkzeuge, "_client",
+        lambda: LearningClient(
+            "http://127.0.0.1:8090/api/v1", "http://127.0.0.1:8091/mcp", "k" * 40,
+            transport=httpx.MockTransport(handle),
+        ),
+    )
+    return anfragen
+
+
+def _nicht_erreichbar() -> httpx.Response:
+    raise httpx.ConnectError("down")
+
+
+def _projektion(**felder: object) -> httpx.Response:
+    return httpx.Response(200, json={
+        "course_id": KURS, "revision": 3, "course": {"course": {"title": "Akku", **felder}},
+    })
+
+
+def _offen(art: str) -> str:
+    return werkzeuge._freigaben.merken(
+        "job-1", 8, 3,
+        {"titel": "Akku", "kapitel": [], "vergleich": {}, "nummer": 1, "course_id": KURS},
+        art=art,
+    ).geheimnis
+
+
+@pytest.mark.parametrize("art", ["kurs", "werkstatt"])
+@pytest.mark.parametrize(
+    ("wert", "text"),
+    [
+        ("alle", "Sichtbar für: Alle in VibeMind"),
+        ("bestimmte", "Sichtbar für: Nur bestimmte Personen"),
+        (None, "Sichtbar für: Wie bisher"),
+    ],
+)
+def test_seite_zeigt_fuer_wen_der_kurs_sichtbar_ist(store, monkeypatch, art, wert, text) -> None:
+    anfragen = _learning(monkeypatch, lambda: _projektion(sichtbarkeit=wert))
+    page = _call("GET", f"/freigabe/{_offen(art)}")
+    assert page.status_code == 200 and text in page.text
+    assert "Sichtbarkeit nicht abrufbar" not in page.text
+    (anfrage,) = anfragen
+    assert anfrage.method == "GET" and anfrage.url.path == f"/api/v1/courses/{KURS}"
+
+
+@pytest.mark.parametrize("art", ["kurs", "werkstatt"])
+@pytest.mark.parametrize(
+    "antwort",
+    [
+        _nicht_erreichbar,
+        lambda: httpx.Response(503),
+        lambda: httpx.Response(404, json={"code": "not_found", "message": "x"}),
+        _projektion,  # older LearnHouse without the field
+        lambda: _projektion(sichtbarkeit="<b>neu</b>"),
+        lambda: _projektion(sichtbarkeit=["alle"]),
+        lambda: httpx.Response(200, json={"course": None}),
+    ],
+    ids=["down", "503", "404", "field missing", "unknown", "list", "no course"],
+)
+def test_ohne_auskunft_bleibt_das_freigeben_moeglich(
+    store, published, werkstatt_freigegeben, monkeypatch, art, antwort
+) -> None:
+    _learning(monkeypatch, antwort)
+    secret = _offen(art)
+    page = _call("GET", f"/freigabe/{secret}")
+    assert page.status_code == 200
+    assert "Sichtbarkeit nicht abrufbar" in page.text and "Sichtbar für" not in page.text
+    assert '<button type="submit"' in page.text and "<b>neu</b>" not in page.text
+    post = _call("POST", f"/freigabe/{secret}", headers={"Origin": ORIGIN})
+    assert post.status_code == 200
+    assert published + werkstatt_freigegeben == ["job-1"]
+
+
+def test_anzeige_ohne_kurskennung_fragt_nicht_nach(store, monkeypatch) -> None:
+    anfragen = _learning(monkeypatch, lambda: _projektion(sichtbarkeit="alle"))
+    page = _call("GET", f"/freigabe/{_pending(store)}")
+    assert "Sichtbarkeit nicht abrufbar" in page.text and anfragen == []

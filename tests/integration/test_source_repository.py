@@ -9,6 +9,7 @@ from uuid import uuid4
 
 import pytest
 from alembic import command
+from alembic.script import ScriptDirectory
 from sqlalchemy import BigInteger, create_engine, delete, func, inspect, select, update
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import sessionmaker
@@ -396,7 +397,8 @@ def test_postgres_migration_and_source_content_are_append_only(
             "SELECT version_num FROM learning_alembic_version"
         ).scalar_one()
 
-    assert version == "0009_review_remediation"
+    neueste = ScriptDirectory.from_config(_config(postgres_session_factory.database_url)).get_current_head()
+    assert version == neueste
     assert ("artifact_id",) in unique_sets
     assert ("source_id", "content_hash", "ingestion_spec_version") in unique_sets
 
@@ -458,10 +460,8 @@ def test_postgres_migration_and_source_content_are_append_only(
     with postgres_session_factory() as session:
         assert session.get(LearningArtifact, generic_artifact_id) is None
 
-    with pytest.raises(
-        RuntimeError,
-        match=r"(?:non-empty (?:Course Factory|source) history|adaptive learning data)",
-    ):
+    # Which guard refuses first depends on what other tests left in this database.
+    with pytest.raises(RuntimeError, match="cannot downgrade "):
         command.downgrade(
             _config(postgres_session_factory.database_url),
             "0002_learning_receipt_claims",
