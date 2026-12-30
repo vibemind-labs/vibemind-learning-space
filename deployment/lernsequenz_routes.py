@@ -8,6 +8,7 @@ learner; mapping the LearnHouse person comes with the player integration (stage 
 
 from __future__ import annotations
 
+import hashlib
 import hmac
 import logging
 import os
@@ -23,7 +24,9 @@ import httpx
 from fastapi import APIRouter, Body, Depends, Header, Query, Request, Response, status
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 
+from spaces.learning.claw.commons import bildart
 from spaces.learning.contracts.lernsequenz import Choice, DrawnExplanation, public_view
+from spaces.learning.deployment.runden_waechter import in_runde
 from spaces.learning.deployment.vibemind_auth import (
     ROLE_AUTHOR,
     ApiError,
@@ -247,6 +250,7 @@ async def tutor(
 
 
 _MAX_UPLOAD_BYTES = 1_500_000_000
+_MAX_RUNDENBILD_BYTES = 5_000_000
 Context = Annotated[VibeMindRequestContext, Depends(vibemind_context)]
 
 
@@ -343,14 +347,49 @@ def _media_root() -> Path:
     return Path(root) / "lernsequenzen" / "medien"
 
 
+def _kein_bild(grund: str) -> ApiError:
+    return ApiError(422, "kein_bild", grund)
+
+
+async def _rundenbild(request: Request, name: str) -> bytes:
+    """The picture a round uploads: PNG or JPEG, named by its own content as in `claw/werkzeuge.py`."""
+    gelesen = bytearray()
+    async for chunk in request.stream():
+        gelesen += chunk
+        if len(gelesen) > _MAX_RUNDENBILD_BYTES:
+            raise ApiError(413, "bild_zu_gross", "Das Bild ist zu groß")
+    daten = bytes(gelesen)
+    if name != f"bild-{hashlib.sha256(daten).hexdigest()[:16]}.{bildart(daten)}":
+        raise _kein_bild("Kein PNG oder JPEG, oder der Name passt nicht zum Inhalt")
+    return daten
+
+
+def _neu_ablegen(daten: bytes, ziel: Path) -> None:
+    """Appears whole or not at all and never replaces a file, also if two upload at the same time."""
+    partial = ziel.with_name(f".{ziel.name}.{uuid4().hex}.part")
+    try:
+        partial.write_bytes(daten)
+        os.link(partial, ziel)  # unlike os.replace it fails if the name is taken
+    except FileExistsError as error:
+        if ziel.stat().st_size != len(daten) or ziel.read_bytes() != daten:
+            raise _kein_bild("Unter diesem Namen liegt schon ein anderes Bild") from error
+    finally:
+        partial.unlink(missing_ok=True)
+
+
 @router.put("/api/v1/lernsequenz-medien/{name}")
 async def upload_media(name: str, request: Request, context: Context) -> JSONResponse:
-    """Slide images for Laura and the finished videos; names only, written atomically."""
+    """Slide images for Laura and the finished videos; names only, written atomically. A round of the
+    course agent only adds pictures and replaces none."""
     context.require(ROLE_AUTHOR)
     if not _MEDIA_NAME.fullmatch(name):
         raise ApiError(status.HTTP_400_BAD_REQUEST, "invalid_request", "Media name is not allowed")
     folder = _media_root()
     folder.mkdir(parents=True, exist_ok=True)
+    if in_runde(request):
+        daten = await _rundenbild(request, name)
+        _neu_ablegen(daten, folder / name)
+        return JSONResponse({"name": name, "bytes": len(daten), "url": f"/lernsequenz-medien/{name}"})
     partial = folder / f".{name}.{uuid4().hex}.part"
     size = 0
     try:

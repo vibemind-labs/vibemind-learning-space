@@ -83,13 +83,14 @@ def aufgaben_titel(aufgabe: dict[str, Any]) -> str:
         summary = rest
     prompt = aufgabe["fassungen"][-1]["content"].get("prompt") if aufgabe["fassungen"] else None
     return (
-        _kurze_zeile(summary)
-        or (_kurze_zeile(prompt) if isinstance(prompt, str) else "")
-        or _kurze_zeile(str(aufgabe["chapter_title"]))
+        kurze_zeile(summary)
+        or (kurze_zeile(prompt) if isinstance(prompt, str) else "")
+        or kurze_zeile(str(aufgabe["chapter_title"]))
     )
 
 
-def _kurze_zeile(text: str) -> str:
+def kurze_zeile(text: str) -> str:
+    """The start of a text as one line of at most 120 characters."""
     text = " ".join(text.split())
     if len(text) <= _TITEL_LAENGE:
         return text

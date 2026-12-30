@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import argparse
 import os
+from collections.abc import Sequence
 from pathlib import Path
 
 from alembic import command
@@ -13,11 +15,14 @@ from spaces.learning.services.course_factory import models as course_factory_mod
 from spaces.learning.services.ingestion import models as ingestion_models  # noqa: F401
 from spaces.learning.services.adaptive_engine import models as adaptive_models  # noqa: F401
 from spaces.learning.services.migration import models as migration_models  # noqa: F401
+from spaces.learning.services.werkstatt import gespraech_models  # noqa: F401
 from spaces.learning.services.werkstatt import models as werkstatt_models  # noqa: F401
 
 
 MIGRATIONS_DIR = Path(__file__).resolve().parents[1] / "services" / "db" / "migrations"
 VERSION_TABLE = "learning_alembic_version"
+# The only revision `--zurueck` goes back to: from there on, down only drops the conversation.
+RUECKWEG_REVISION = "0023_sitzung_herkunft"
 PHASE_ONE_REVISION = "0001_learning_core"
 RECEIPT_CLAIMS_REVISION = "0002_learning_receipt_claims"
 LEGACY_CORE_TABLES = {
@@ -88,11 +93,24 @@ def migrate(database_url: str) -> None:
     command.upgrade(config, "head")
 
 
-def main() -> int:
+def zurueck(database_url: str) -> None:
+    command.downgrade(_config(database_url), RUECKWEG_REVISION)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Bring the Learning schema to its newest revision.")
+    parser.add_argument(
+        "--zurueck", choices=[RUECKWEG_REVISION],
+        help="go back to this revision instead (its newer tables are dropped)",
+    )
+    angaben = parser.parse_args(argv)
     database_url = os.environ.get("LEARNING_DATABASE_URL", "").strip()
     if not database_url:
         raise SystemExit("LEARNING_DATABASE_URL is required")
-    migrate(database_url)
+    if angaben.zurueck:
+        zurueck(database_url)
+    else:
+        migrate(database_url)
     return 0
 
 

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import html
 import re
+import time
 from dataclasses import dataclass
 from typing import Any
 
@@ -23,6 +24,9 @@ BREITEN = (1000, 700, 500)  # px; die naechstkleinere, wenn die Datei zu gross i
 MAX_BYTES = 580_000
 _BILDER = frozenset({"image/png", "image/jpeg", "image/svg+xml"})
 _FELDER = "LicenseShortName|LicenseUrl|Artist"
+_UEBERLASTET = "cirrussearch-too-busy-error"
+_PAUSEN_S = (1.0, 2.0)  # dazwischen fragt die Suche noch einmal
+_SCHLAF = time.sleep
 _TAG = re.compile(r"<[^>]*>")
 _SEITE = re.compile(r"^https://commons\.wikimedia\.org/wiki/File:[^\s]{1,400}$")
 _HTTPS = re.compile(r"^https://[^\s]{1,400}$")
@@ -98,6 +102,24 @@ def _datei(seite: dict[str, Any]) -> Datei | None:
 
 
 def _abfragen(http: httpx.Client, params: dict[str, str], breite: int) -> list[Datei]:
+    """Einen Fehler meldet Commons auch mit Status 200; er darf nie wie „keine Treffer“ aussehen."""
+    for pause in (*_PAUSEN_S, None):
+        antwort = _antwort(http, params, breite)
+        if "error" not in antwort:
+            break
+        fehler = antwort["error"]
+        if not isinstance(fehler, dict) or fehler.get("code") != _UEBERLASTET:
+            raise CommonsFehler("Wikimedia Commons konnte die Anfrage nicht beantworten")
+        if pause is None:
+            raise CommonsFehler("Die Suche von Wikimedia Commons ist gerade überlastet. "
+                                "Das liegt nicht am Suchwort; bitte später noch einmal versuchen.")
+        _SCHLAF(pause)
+    seiten = antwort.get("query", {}).get("pages", [])
+    seiten = sorted((s for s in seiten if isinstance(s, dict)), key=lambda s: s.get("index", 0))
+    return [d for d in map(_datei, seiten) if d is not None]
+
+
+def _antwort(http: httpx.Client, params: dict[str, str], breite: int) -> dict[str, Any]:
     try:
         antwort = http.get(API, params={
             "action": "query", "format": "json", "formatversion": "2", "prop": "imageinfo",
@@ -109,11 +131,12 @@ def _abfragen(http: httpx.Client, params: dict[str, str], breite: int) -> list[D
         raise CommonsFehler(
             f"Wikimedia Commons ist nicht erreichbar oder lehnt die Anfrage ab ({antwort.status_code})")
     try:
-        seiten = antwort.json().get("query", {}).get("pages", [])
+        inhalt = antwort.json()
     except ValueError as fehler:
         raise CommonsFehler("Die Antwort von Wikimedia Commons ist nicht lesbar") from fehler
-    seiten = sorted((s for s in seiten if isinstance(s, dict)), key=lambda s: s.get("index", 0))
-    return [d for d in map(_datei, seiten) if d is not None]
+    if not isinstance(inhalt, dict):
+        raise CommonsFehler("Die Antwort von Wikimedia Commons ist nicht lesbar")
+    return inhalt
 
 
 def suchen(http: httpx.Client, suchwort: str, *, anzahl: int = 20) -> list[Datei]:

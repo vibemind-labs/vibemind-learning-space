@@ -579,7 +579,8 @@ const COMMONS_DATEI = /^https:\/\/commons\.wikimedia\.org\/wiki\/File:[^\s]+$/;
 
 /**
  * Die Quellenangabe zum Bild einer Aufgabe (`presentation.bildquelle`): `text` für die Karte, `href` nur für
- * eine Dateiseite bei Wikimedia Commons. Ein eigenes Diagramm (`eigen: true`) nennt nur seinen Titel.
+ * eine Dateiseite bei Wikimedia Commons. Ein eigenes Diagramm (`eigen: true`) und ein hochgeladenes Bild
+ * (`hochgeladen: true`) nennen nur ihren Titel.
  * Null ohne Bild oder ohne vollständige Angabe.
  */
 export function bildquelleAus(task) {
@@ -587,9 +588,10 @@ export function bildquelleAus(task) {
   const q = p?.bildquelle;
   if (typeof p?.image !== "string" || !q) return null;
   if (q.ki === true) return { text: "Bild: KI-erzeugt", href: null };
-  if (q.eigen === true) {
+  if (q.eigen === true || q.hochgeladen === true) {
     const titel = typeof q.titel === "string" ? q.titel.trim() : "";
-    return titel ? { text: `Diagramm: ${titel}, eigene Darstellung`, href: null } : null;
+    if (!titel) return null;
+    return { text: q.eigen === true ? `Diagramm: ${titel}, eigene Darstellung` : `Bild: ${titel}`, href: null };
   }
   const teile = [q.titel, q.urheber, q.lizenz];
   if (!teile.every((t) => typeof t === "string" && t.trim())) return null;

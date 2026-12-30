@@ -36,8 +36,10 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
+from contextvars import ContextVar
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, Literal
 from urllib.parse import quote
 from uuid import UUID, uuid4
@@ -124,12 +126,24 @@ _REASONS = {
 }
 
 
-def _client() -> LearningClient:
+# The header of the round this call belongs to, empty outside a round. Only the server of a round and
+# the worker (`runde/`) set it, so a call to the shared service never carries one.
+RUNDEN_KOPF: ContextVar[Mapping[str, str]] = ContextVar("RUNDEN_KOPF", default=MappingProxyType({}))
+
+
+def _client(*, leise: bool = False) -> LearningClient:
     return LearningClient(
         os.environ.get("LEARNING_CLAW_API_URL", "http://127.0.0.1:8090/api/v1"),
         os.environ.get("LEARNING_CLAW_MCP_URL", "http://127.0.0.1:8091/mcp"),
         os.environ.get("LEARNING_VIBEMIND_SERVICE_KEY", ""),
+        kopf=RUNDEN_KOPF.get(),
+        leise=leise,
     )
+
+
+def _abgelehnt(grund: str, code: str) -> dict[str, Any]:
+    """In a round the answer also names the `code`: `runde/` words the reason itself."""
+    return {"ok": False, "fehler": grund, **({"code": code} if RUNDEN_KOPF.get() else {})}
 
 
 def _run(action: Callable[[LearningClient], dict[str, Any]]) -> dict[str, Any]:
@@ -140,16 +154,13 @@ def _run(action: Callable[[LearningClient], dict[str, Any]]) -> dict[str, Any]:
     except LearningRejected as error:
         reason = _REASONS.get(error.code) or (error.message or error.code)[:_MESSAGE_LIMIT]
         logger.info("Learning rejected a claw call: %s", error.code)
-        out: dict[str, Any] = {"ok": False, "fehler": reason}
-        if error.details.get("neueste") is not None:
-            out["neueste"] = error.details["neueste"]
-        return out
+        return {**_abgelehnt(reason, error.code), **error.details}
     except LearningUnavailable as error:
-        return {"ok": False, "fehler": str(error)}
+        return _abgelehnt(str(error), "nicht_erreichbar")
     except httpx.HTTPError:
-        return {"ok": False, "fehler": "Learning ist nicht erreichbar"}
+        return _abgelehnt("Learning ist nicht erreichbar", "nicht_erreichbar")
     except (ValueError, KeyError) as error:
-        return {"ok": False, "fehler": f"Ungueltige Eingabe oder Antwort: {error}"[:_MESSAGE_LIMIT]}
+        return _abgelehnt(f"Ungueltige Eingabe oder Antwort: {error}"[:_MESSAGE_LIMIT], "unlesbar")
 
 
 def _uuid(value: str) -> str:
@@ -828,6 +839,7 @@ def bewertung_zeigen(evaluation_id: str, session_id: str) -> dict[str, Any]:
 
 _WERKSTATT = "/werkstatt"
 _AUTOR = {"X-Werkstatt-Author": "claw"}
+_EGAL: Any = object()  # no version named: the write goes through whatever the newest one is
 
 
 def _seg(value: str) -> str:
@@ -990,9 +1002,15 @@ def _bild_patch(task_id: str, basis: int | None, felder: dict[str, Any], grund: 
 
 def werkstatt_aufgabe_loeschen(task_id: str) -> dict[str, Any]:
     """Loescht eine Aufgabe in der Werkstatt (ihre Fassungen bleiben nachvollziehbar)."""
+    return _loeschen(task_id)
+
+
+def _loeschen(task_id: str, based_on: Any = _EGAL) -> dict[str, Any]:
+    """With `based_on` (None: an idea without a version) only if that is still the newest version."""
+    suffix = "" if based_on is _EGAL else f"?based_on={int(based_on or 0)}"
     return _run(
         lambda client: client.delete(
-            f"{_WERKSTATT}/aufgaben/{_seg(task_id)}", roles=ROLE_AUTHOR, extra=_AUTOR
+            f"{_WERKSTATT}/aufgaben/{_seg(task_id)}{suffix}", roles=ROLE_AUTHOR, extra=_AUTOR
         )
     )
 
@@ -1004,8 +1022,14 @@ def werkstatt_fassungen(task_id: str) -> dict[str, Any]:
 
 def werkstatt_zurueckholen(task_id: str, fassung: int) -> dict[str, Any]:
     """Holt eine fruehere Fassung als neue neueste Fassung zurueck."""
+    return _zurueckholen(task_id, fassung)
+
+
+def _zurueckholen(task_id: str, fassung: int | None, based_on: Any = _EGAL) -> dict[str, Any]:
+    """`based_on` as in `_loeschen`; `fassung` None brings back an idea without a version."""
+    basis = {} if based_on is _EGAL else {"based_on": based_on}
     return _ws_post(
-        f"/aufgaben/{_seg(task_id)}/zurueckholen", {"number": fassung},
+        f"/aufgaben/{_seg(task_id)}/zurueckholen", {"number": fassung, **basis},
         timeout=_FREIGEBEN_TIMEOUT_SECONDS,  # the version is checked anew
     )
 
@@ -1125,11 +1149,19 @@ def werkstatt_bild_suchen(suchwort: str, anzahl: int = 6) -> dict[str, Any]:
     Du zeigst der Inhaberin die Treffer mit ihren Seiten und laesst SIE waehlen; du waehlst nie selbst.
     Fuer „Benennen“ braucht es ein Bild ohne eingetragene Namen.
     """
+    gesucht = _bilder_suchen(suchwort, anzahl)
+    for treffer in gesucht["daten"]["treffer"] if gesucht["ok"] else ():
+        del treffer["vorschau_url"]
+    return gesucht
+
+
+def _bilder_suchen(suchwort: str, anzahl: int) -> dict[str, Any]:
+    """`werkstatt_bild_suchen`, je Treffer dazu `vorschau_url`: die verkleinerte Fassung bei Wikimedia."""
     def arbeit(http: httpx.Client) -> dict[str, Any]:
         gefunden = commons.suchen(http, str(suchwort)[:200])
         brauchbar = [d for d in gefunden if _bild_brauchbar(d) is None]
         treffer = [{"datei": d.datei, "titel": d.titel, "urheber": d.urheber or "unbekannt", "lizenz": d.lizenz,
-                    "seite": d.seite, "breite": d.breite, "hoehe": d.hoehe}
+                    "seite": d.seite, "breite": d.breite, "hoehe": d.hoehe, "vorschau_url": d.bild_url}
                    for d in brauchbar[: max(1, min(int(anzahl), 10))]]
         return {"ok": True, "daten": {"treffer": treffer, "aussortiert": len(gefunden) - len(brauchbar)}}
 
@@ -1229,6 +1261,14 @@ def werkstatt_diagramm_setzen(
     Diagramm als SVG (taugt als HTML-Konzept). Lernende sehen das Diagramm erst nach der Freigabe; danach
     `werkstatt_vorschau` zeigen. Wegnehmen: `werkstatt_bild_setzen(task_id, None)`.
     """
+    return _diagramm_setzen(task_id, titel, knoten, kanten, richtung, gruppen, html=True)
+
+
+def _diagramm_setzen(
+    task_id: str, titel: str, knoten: list[dict[str, Any]], kanten: list[dict[str, Any]] | None,
+    richtung: str, gruppen: list[dict[str, Any]] | None, *, html: bool,
+) -> dict[str, Any]:
+    """Ohne `html` entsteht keine Datei auf diesem Rechner, und die Antwort nennt keinen Pfad."""
     from pydantic import ValidationError
 
     from ..services.werkstatt.aufgabenbild import EIGEN
@@ -1241,6 +1281,8 @@ def werkstatt_diagramm_setzen(
         diagramm = Diagramm.model_validate(
             {"richtung": richtung, "knoten": knoten, "kanten": kanten or [], "gruppen": gruppen or []})
     except ValidationError as fehler:
+        if fehler.errors()[0]["type"] != "value_error":  # pydantic's own words, not a sentence of ours
+            return _abgelehnt(_liste_fehler(fehler), "diagramm_ungueltig")
         return {"ok": False, "fehler": _liste_fehler(fehler)}
     gelesen = werkstatt_fassungen(task_id)
     if not gelesen.get("ok"):
@@ -1258,8 +1300,9 @@ def werkstatt_diagramm_setzen(
         masse = zeichner.png_masse(daten)
         if masse is None or masse[0] > zeichner.MAX_BREITE or len(daten) > zeichner.MAX_BYTES:
             return {"ok": False, "fehler": "Das Diagramm ist als Bild zu groß; bitte weniger Kästen oder kürzere Texte"}
-        svg = zeichnen(dot, "svg")
-        zeichner.html_seite(titel, svg)  # prueft das SVG, bevor irgendetwas geschrieben wird
+        if html:
+            svg = zeichnen(dot, "svg")
+            zeichner.html_seite(titel, svg)  # prueft das SVG, bevor irgendetwas geschrieben wird
     except zeichner.ZeichnerFehler as fehler:
         return {"ok": False, "fehler": str(fehler)}
     name = f"bild-{hashlib.sha256(daten).hexdigest()[:16]}.png"
@@ -1276,15 +1319,17 @@ def werkstatt_diagramm_setzen(
         f"Diagramm: {titel} ({len(diagramm.knoten)} Kästen, {len(diagramm.kanten)} Pfeile)")
     if not geaendert.get("ok"):
         return geaendert
-    try:
-        seite: str | None = str(zeichner.html_ablegen(titel, svg))
-    except OSError:
-        logger.warning("HTML-Seite zum Diagramm konnte nicht abgelegt werden", exc_info=True)
-        seite = None
-    return {"ok": True, "daten": {
+    ergebnis = {
         "fassung": (geaendert.get("daten") or {}).get("number"), "bild": name,
-        "quelle": f"Diagramm: {titel}, {EIGEN}", "html": seite,
-    }}
+        "quelle": f"Diagramm: {titel}, {EIGEN}",
+    }
+    if html:
+        try:
+            ergebnis["html"] = str(zeichner.html_ablegen(titel, svg))
+        except OSError:
+            logger.warning("HTML-Seite zum Diagramm konnte nicht abgelegt werden", exc_info=True)
+            ergebnis["html"] = None
+    return {"ok": True, "daten": ergebnis}
 
 
 # --- KI-erzeugte Szene an der Aufgabe (ComfyUI auf diesem Rechner) ------------

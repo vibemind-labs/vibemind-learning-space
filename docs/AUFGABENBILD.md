@@ -22,7 +22,8 @@ Commons nennt keinen, wird das Bild ebenfalls abgelehnt.
 
 Die Regel steht an zwei Stellen: im Werkzeug vor dem Ablegen und im Schema des Inhalts. Ein Bild mit
 unzulässiger Lizenz lässt sich deshalb gar nicht speichern. Titel, Urheber und Lizenz kommen immer aus den
-Angaben von Commons; `werkstatt_aufgabe_aendern` nimmt das Feld `bild` nicht an.
+Angaben von Commons; `werkstatt_aufgabe_aendern` nimmt das Feld `bild` nicht an. Beim Ausformulieren kommt das
+Bild nur aus der Fassung, auf der ausformuliert wird: Das Modell darf es weglassen, aber kein anderes setzen.
 
 Die Regel ist eine technische Vorauswahl. Die Angaben bei Commons können falsch sein, und Rechtsberatung ist
 das nicht.
@@ -93,6 +94,25 @@ zeichnet Aufbau, Abläufe und Beschriftungen falsch.
   Ausgabeordner (`lernaufgabe-szene_…`).
 - **Quellenzeile:** „Bild: KI-erzeugt“; im Katalog steht nur `bildquelle: {ki: true}`.
 - **Hinweis in der Freigabe:** Jede Aufgabe mit KI-Bild erzeugt den Befund `bild_ki`. Er sperrt nicht.
+
+## Hochgeladenes Bild
+
+Im Gespräch zur Kursseite kann ein Mensch Bilder an seine Nachricht hängen; der Kurs-Agent kann eines davon an
+eine Aufgabe setzen (`bild.herkunft: "hochgeladen"`).
+
+- **Annehmen:** PNG, JPEG oder WebP, höchstens 10 MB und 50 Millionen Bildpunkte
+  (`services/werkstatt/bildaufnahme.py`). Das Bild wird gedreht, auf höchstens 1568 px Kante verkleinert und neu
+  geschrieben, als PNG oder, wenn das mehr als 580.000 Bytes ergibt, als JPEG. Aufnahmeort, Kamera, Kommentare und
+  Farben unter durchsichtigen Stellen gehen nicht mit. Es wird ein Bild zugleich gerechnet, höchstens drei warten.
+- **Beleg:** Die Antwort auf das Hochladen enthält einen signierten Beleg, der 24 Stunden und nur für diesen Kurs
+  gilt. Eine Nachricht nimmt nur Bilder mit Beleg an, und nur, wenn der Mensch die Rechte daran bestätigt.
+- **Setzen in einer Runde:** nur ein Bild, das an einer Nachricht dieses Kurses hängt oder unverändert schon in der
+  neuesten Fassung der Aufgabe steht; sonst `bild_unbekannt`.
+- **Inhalt:** `image`, `width`, `height`, `titel` und `herkunft`, ohne Urheber und Lizenz. Ein leerer Titel wird
+  beim Anhängen zu „Bild“.
+- **Quellenzeile:** „Bild: <Titel>“, ohne Link; im Katalog steht `bildquelle: {titel, hochgeladen: true}`.
+- **Hinweis in der Freigabe:** Jede Aufgabe mit hochgeladenem Bild erzeugt den Befund `bild_hochgeladen`. Er sperrt
+  nicht.
 
 ## Offen
 

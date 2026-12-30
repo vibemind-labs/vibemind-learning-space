@@ -6,6 +6,8 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from sqlalchemy import text
+from sqlalchemy.exc import DBAPIError
 
 from spaces.learning.deployment import worker
 from spaces.learning.deployment.migrate import migrate
@@ -32,6 +34,16 @@ def test_runtime_metadata_registers_ingestion_owned_tables(tmp_path: Path) -> No
     assert _migration_probe(database_url) is False
 
 
+def test_database_errors_do_not_show_the_values_of_a_statement(tmp_path: Path) -> None:
+    engine = create_learning_engine(f"sqlite:///{tmp_path / 'errors.db'}")
+    try:
+        with engine.connect() as connection, pytest.raises(DBAPIError) as caught:
+            connection.execute(text("SELECT :person FROM missing_table"), {"person": "person-geheim-1"})
+    finally:
+        engine.dispose()
+    assert "missing_table" in str(caught.value) and "person-geheim-1" not in str(caught.value)
+
+
 def test_migrate_creates_all_learning_owned_tables(tmp_path: Path) -> None:
     database_url = f"sqlite:///{tmp_path / 'runtime.db'}"
 
@@ -47,7 +59,7 @@ def test_migrate_creates_all_learning_owned_tables(tmp_path: Path) -> None:
             revision = connection.exec_driver_sql(
                 "SELECT version_num FROM learning_alembic_version"
             ).scalar_one()
-            assert revision == "0023_sitzung_herkunft"
+            assert revision == "0024_gespraech"
     finally:
         engine.dispose()
 
@@ -69,7 +81,7 @@ def test_migrate_adopts_complete_pre_alembic_learning_schema(tmp_path: Path) -> 
             revision = connection.exec_driver_sql(
                 "SELECT version_num FROM learning_alembic_version"
             ).scalar_one()
-            assert revision == "0023_sitzung_herkunft"
+            assert revision == "0024_gespraech"
     finally:
         engine.dispose()
 
@@ -129,7 +141,7 @@ def test_migrate_upgrades_phase_one_pre_alembic_receipts_as_terminal(
                 "SELECT version_num FROM learning_alembic_version"
             ).scalar_one()
         assert terminal in {True, 1}
-        assert revision == "0023_sitzung_herkunft"
+        assert revision == "0024_gespraech"
     finally:
         engine.dispose()
 

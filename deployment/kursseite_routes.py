@@ -15,13 +15,14 @@ from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, status
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import ConfigDict, Field, ValidationError
 from sqlalchemy.exc import IntegrityError
 
 from spaces.learning.contracts.course_factory_api import ApiErrorV1
 from spaces.learning.deployment.lernende_auth import lernende_person
 from spaces.learning.deployment.vibemind_auth import ApiError
 from spaces.learning.deployment.werkstatt_routes import _artifact_store, _runtime, _snapshots
+from spaces.learning.deployment.werkstatt_routes import _Body as _WerkstattBody
 from spaces.learning.services.werkstatt.ansicht_link import ansicht_url
 from spaces.learning.services.werkstatt.befunde import aktuelle_befunde, blockierende, quellen_lesen
 from spaces.learning.services.werkstatt.inhalt import Fach, fach_aus
@@ -31,7 +32,7 @@ from spaces.learning.services.werkstatt.kursstand import (
     aufgaben_titel,
     kursstand,
 )
-from spaces.learning.services.werkstatt.store import WerkstattKonflikt
+from spaces.learning.services.werkstatt.store import EGAL, WerkstattKonflikt
 from spaces.learning.services.werkstatt.uebernahme import (
     EntwurfNichtLesbar,
     NichtVeroeffentlicht,
@@ -48,8 +49,8 @@ router = APIRouter(prefix="/api/v1/kursseite", dependencies=[Depends(lernende_pe
 Person = Annotated[str, Depends(lernende_person)]
 
 
-class _Body(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True)
+class _Body(_WerkstattBody):
+    model_config = ConfigDict(strict=True)
 
 
 class Bestand(_Body):
@@ -59,6 +60,7 @@ class Bestand(_Body):
 class Zurueckholen(_Body):
     number: int | None = Field(ge=1)  # None: a mere idea, which has no version
     based_on: int | None = Field(ge=1)
+    geloescht: bool | None = None  # whether the page showed the task as deleted; None: not said
 
 
 class FachWahl(_Body):
@@ -212,7 +214,8 @@ def zurueckholen(
     )
     try:
         neu = runtime.store.zurueckholen(
-            task_id, body.number, author_ref=person, findings=findings, based_on=body.based_on
+            task_id, body.number, author_ref=person, findings=findings, based_on=body.based_on,
+            erwartet_geloescht=EGAL if body.geloescht is None else body.geloescht,
         )
     except WerkstattKonflikt as konflikt:
         return _konflikt(konflikt.neueste.get("number"))

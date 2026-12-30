@@ -121,6 +121,47 @@ def test_suche_meldet_wenn_commons_ablehnt(netz: tuple[Commons, Learning], monke
 
 # ---- Setzen ------------------------------------------------------------------------------------------------
 
+def _commons_antwortet(monkeypatch: pytest.MonkeyPatch, antworten: list[dict[str, Any]]) -> list[float]:
+    """Commons gibt der Reihe nach diese Antworten, immer mit Status 200; zurueck kommen die Pausen."""
+    rest = iter(antworten)
+    monkeypatch.setattr(werkzeuge, "_commons_transport", lambda: httpx.MockTransport(
+        lambda request: httpx.Response(200, json=next(rest))))
+    pausen: list[float] = []
+    monkeypatch.setattr(commons, "_SCHLAF", pausen.append)
+    return pausen
+
+
+UEBERLASTET = {"error": {"code": "cirrussearch-too-busy-error", "info": "Search is currently too busy."}}
+
+
+def test_suche_versucht_es_bei_ueberlasteter_suche_noch_einmal(
+    netz: tuple[Commons, Learning], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pausen = _commons_antwortet(
+        monkeypatch, [UEBERLASTET, UEBERLASTET, {"query": {"pages": [seite("Eiche.jpg", "CC0", mime="image/jpeg")]}}])
+    out = werkzeuge.werkstatt_bild_suchen("oak tree")
+    assert [t["titel"] for t in out["daten"]["treffer"]] == ["Eiche.jpg"]
+    assert pausen == [1.0, 2.0]
+
+
+def test_suche_meldet_ueberlastung_statt_keiner_treffer(
+    netz: tuple[Commons, Learning], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _commons_antwortet(monkeypatch, [UEBERLASTET] * 3)
+    out = werkzeuge.werkstatt_bild_suchen("oak tree")
+    assert out == {"ok": False, "fehler": "Die Suche von Wikimedia Commons ist gerade überlastet. "
+                                          "Das liegt nicht am Suchwort; bitte später noch einmal versuchen."}
+
+
+def test_suche_meldet_jeden_anderen_fehler_von_commons_sofort(
+    netz: tuple[Commons, Learning], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pausen = _commons_antwortet(monkeypatch, [{"error": {"code": "internal_api_error", "info": "geheim"}}])
+    out = werkzeuge.werkstatt_bild_suchen("oak tree")
+    assert out == {"ok": False, "fehler": "Wikimedia Commons konnte die Anfrage nicht beantworten"}
+    assert pausen == []
+
+
 def test_setzen_legt_die_kopie_ab_und_traegt_bild_mit_lizenz_ein(netz: tuple[Commons, Learning]) -> None:
     c, lern = netz
     c.seiten = [seite("Chromosome.svg", "CC BY-SA 3.0")]

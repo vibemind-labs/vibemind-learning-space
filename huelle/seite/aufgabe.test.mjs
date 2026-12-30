@@ -968,6 +968,16 @@ test("bildquelleAus: ein KI-erzeugtes Bild sagt das, ohne Link", async () => {
   assert.equal(bildquelleAus(task({ ki: "ja" })), null);
 });
 
+test("bildquelleAus: ein hochgeladenes Bild nennt nur seinen Titel, ohne Link", async () => {
+  const { bildquelleAus } = await import("./aufgabe.js");
+  const task = (bildquelle) => ({ type: "penecho_canvas", presentation: { image: "/lernen/api/medien/bild-0123456789abcdef.jpg", bildquelle } });
+  assert.deepEqual(bildquelleAus(task({ titel: " Tafelbild ", hochgeladen: true })), { text: "Bild: Tafelbild", href: null });
+  assert.equal(bildquelleAus(task({ titel: "X", hochgeladen: true, quelle_url: "https://commons.wikimedia.org/wiki/File:X.png" })).href, null);
+  // Ohne Titel keine Zeile; „hochgeladen“ muss genau true sein.
+  assert.equal(bildquelleAus(task({ titel: " ", hochgeladen: true })), null);
+  assert.equal(bildquelleAus(task({ titel: "X", hochgeladen: "ja" })), null);
+});
+
 test("Aufgabenkarte: die Quellenangabe steht bei der Aufgabe, der Link öffnet außerhalb der Seite", async () => {
   const { readFileSync } = await import("node:fs");
   const js = readFileSync(new URL("./huelle.js", import.meta.url), "utf8");

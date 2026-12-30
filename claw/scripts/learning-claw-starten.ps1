@@ -73,7 +73,13 @@ $Dienste = @(
         Args = @('-u', '-m', 'spaces.learning.claw.server')
         Cwd  = $OsRoot
         # Schluessel holt der Sidecar selbst aus der Learning-.env (server.py::_load_env_fallback).
-        Env  = @{ LEARNING_CLAW_MCP_TOKEN = $McpToken }
+        Env  = @{
+            LEARNING_CLAW_MCP_TOKEN = $McpToken
+            # Kursgespraech: nur genau `an` in der Umgebung der Aufgabe schaltet es ein.
+            LEARNING_GESPRAECH    = $(if ($env:LEARNING_GESPRAECH -ceq 'an') { 'an' } else { 'aus' })
+            # Zaehlt die Runden des Kursgespraechs; ohne ihn laeuft keine.
+            VIBEMIND_BUDGET_MODUL = (Join-Path $Root 'scripts\claude_budget.py')
+        }
         Was  = 'MCP-Sidecar (die Werkzeuge des Agenten, nur 127.0.0.1)'
     },
     @{

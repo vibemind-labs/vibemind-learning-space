@@ -18,6 +18,7 @@ from spaces.learning.services.ingestion.models import (
     LearningSourceChunk,
     LearningSourceRevision,
 )
+from spaces.learning.services.werkstatt.gespraech import RundenBezug
 
 from spaces.learning.tests.integration.course_factory_api_support import SERVICE_KEY, ApiHarness, headers, sha256
 
@@ -235,7 +236,7 @@ def test_patch_erste_fassung_ist_neu_ohne_basis(env: Env) -> None:
     env.kurs()
     fassung = env.erste_fassung(env.aufgabe())
     assert (fassung["number"], fassung["based_on"], fassung["art"]) == (1, None, "neu")
-    assert fassung["author_ref"] == "kursleitung-a"
+    assert fassung["author_ref"] == "mensch"
     assert fassung["reason"] == "Aenderung"
 
 
@@ -268,7 +269,7 @@ def test_patch_auf_alter_basis_gibt_409_mit_neuester(env: Env) -> None:
     body = response.json()
     assert body["code"] == "konflikt"
     assert body["neueste"]["number"] == 2
-    assert body["neueste"]["author_ref"] == "kursleitung-a"
+    assert body["neueste"]["author_ref"] == "mensch"
     assert len(env.client.get(f"/api/v1/werkstatt/aufgaben/{task_id}/fassungen", headers=env.h()).json()["fassungen"]) == 2
 
 
@@ -987,6 +988,17 @@ def test_zurueckholen_waehrend_gebaut_wird_ist_409(env: Env) -> None:
     assert len(store.fassungen(task_id)) == 1
     store.auftrag_fehler(auftrag["id"], "abgebrochen")
     assert _zurueckholen(env, task_id, 1).status_code == 200
+
+
+def test_auftrag_zeigt_weder_person_noch_runde(env: Env) -> None:
+    env.kurs()
+    store = werkstatt_routes._runtime().store
+    auftrag = store.auftrag_anlegen(
+        env.course_id, kind="ausformulieren", input={}, task_id=env.aufgabe(),
+        runde=RundenBezug("runde-geheim-1", None), person_ref="person-geheim-1",
+    )
+    antwort = env.client.get(f"/api/v1/werkstatt/auftraege/{auftrag['id']}", headers=env.h())
+    assert antwort.status_code == 200 and "geheim" not in antwort.text
 
 
 def test_zurueckholen_ohne_bereite_quelle_geht_und_schreibt_keinen_quellenstand(env: Env) -> None:

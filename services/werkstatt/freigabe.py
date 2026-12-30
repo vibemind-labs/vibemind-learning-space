@@ -345,6 +345,12 @@ def freigabe_vorbereiten(
                 "text": f"Die Aufgabe „{a['summary']}“ trägt ein KI-erzeugtes Bild; bitte in der Vorschau "
                         "ansehen, ob es zeigt, was die Aufgabe beschreibt.",
             })
+        elif bild is not None and bild.herkunft == "hochgeladen":
+            befunde.append({
+                "code": "bild_hochgeladen", "task_id": a["task_id"], "blockierend": False,
+                "text": f"Die Aufgabe „{a['summary']}“ trägt ein hochgeladenes Bild; Rechte und Inhalt hat "
+                        "bestätigt, wer es angehängt hat.",
+            })
         blockierend = blockierende(aktuell[a["task_id"]])
         if isinstance(inhalt, Code):
             verboten = [e for e in inhalt.erlaubnisse if regeln.get(e) == "nie"]

@@ -21,6 +21,10 @@ BILD: dict[str, Any] = {
     "titel": "Chromosome.svg", "urheber": "Magnus Manske", "lizenz": "CC BY-SA 3.0",
     "lizenz_url": "https://creativecommons.org/licenses/by-sa/3.0", "quelle_url": "https://commons.wikimedia.org/wiki/File:Chromosome.svg",
 }
+HOCHGELADEN: dict[str, Any] = {
+    "image": "/lernsequenz-medien/bild-0123456789abcdef.jpg", "width": 1568, "height": 1176,
+    "titel": "Tafelbild", "herkunft": "hochgeladen",
+}
 RUBRIK = [{"criterion_id": f"r{i}", "description": f"Teil {i} richtig benannt", "points": 1} for i in (1, 2, 3)]
 
 
@@ -128,3 +132,34 @@ def test_lernende_bekommen_bild_und_quellenangabe(tmp_path: Path, item_type: str
     assert darstellung["image"] == BILD["image"] and (darstellung["width"], darstellung["height"]) == (1000, 750)
     assert darstellung["bildquelle"] == quelle and "geheim" not in darstellung
     engine.dispose()
+
+
+# herkunft "hochgeladen": a person attached the picture and confirmed that it may be used
+
+
+def test_hochgeladenes_bild_an_offener_aufgabe_und_skizze() -> None:
+    for bauen in (offen, skizze):
+        bild = inhalt_lesen(bauen(bild=HOCHGELADEN)).bild
+        assert (bild.herkunft, bild.titel) == ("hochgeladen", "Tafelbild")
+    assert inhalt_lesen(offen(bild=BILD)).bild.herkunft == "commons"
+
+
+@pytest.mark.parametrize("feld,wert", [
+    ("lizenz", "CC0"), ("urheber", "Jemand"), ("lizenz_url", "https://creativecommons.org/"),
+    ("quelle_url", "https://commons.wikimedia.org/wiki/File:X.png"), ("beschreibung", "eine Szene"),
+    ("modell", "FLUX.2 klein"), ("diagramm", {"knoten": [{"id": "a", "text": "A"}, {"id": "b", "text": "B"}]}),
+    ("titel", ""), ("titel", None),
+])
+def test_hochgeladenes_bild_nennt_nur_seinen_titel(feld: str, wert: Any) -> None:
+    with pytest.raises(ValidationError):
+        inhalt_lesen(offen(bild={**HOCHGELADEN, feld: wert}))
+
+
+def test_hochgeladenes_bild_in_katalog_und_vorschau() -> None:
+    assert quellenzeile(inhalt_lesen(offen(bild=HOCHGELADEN)).bild) == "Bild: Tafelbild"
+    _typ, _erwartet, config, _rubrik = _item_felder("item-1", inhalt_lesen(offen(bild=HOCHGELADEN)))
+    assert config["presentation"] == {
+        "image": HOCHGELADEN["image"], "width": 1568, "height": 1176,
+        "bildquelle": {"titel": "Tafelbild", "hochgeladen": True},
+    }
+    assert vorschau(offen(bild=HOCHGELADEN))["text"].endswith("Bild: Tafelbild")

@@ -7,12 +7,17 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import re
+import shutil
+import subprocess
 from pathlib import Path
 
+import pytest
 import yaml
 
 from spaces.learning.claw import server
+from spaces.learning.claw.runde import arbeiter
 
 CLAW_DIR = Path(__file__).resolve().parents[2] / "claw"
 GATEWAY = CLAW_DIR / "gateway"
@@ -184,8 +189,6 @@ def test_start_script_passes_token_only_to_both_children_and_restores_env():
 def test_probe_requires_token_and_sends_bearer():
     probe = _load_probe()
     assert probe.auth_headers({"LEARNING_CLAW_MCP_TOKEN": "x" * 40}) == {"Authorization": "Bearer " + "x" * 40}
-    import pytest
-
     with pytest.raises(ValueError):
         probe.auth_headers({})
 
@@ -207,6 +210,61 @@ def test_start_script_rejects_short_preset_token():
     assert "kuerzer als 32 Zeichen" in text
     assert "if ($McpToken -and $McpToken.Length -lt 32) {" in text
     assert "if (-not $McpToken) {" in text
+
+
+def _sidecar_env() -> str:
+    """The `Env` block of the sidecar in the start script."""
+    text = START.read_text(encoding="utf-8")
+    return text[text.index("Name = 'learning_claw_mcp'"):text.index("Name = 'learning_claw_shim'")]
+
+
+def test_start_script_gives_the_sidecar_switch_and_budget_guard():
+    block = _sidecar_env()
+    assert "VIBEMIND_BUDGET_MODUL = (Join-Path $Root 'scripts\\claude_budget.py')" in block
+    assert re.search(r"LEARNING_GESPRAECH\s+= ", block)
+    # The switch comes from the environment of the task only, never from the .env of Learning.
+    assert "LEARNING_GESPRAECH" not in server._ENV_KEYS
+
+
+@pytest.mark.skipif(shutil.which("powershell") is None, reason="needs Windows PowerShell")
+def test_start_script_switch_is_off_unless_it_says_an():
+    """Only the expression runs here, not the script."""
+    found = re.search(r"LEARNING_GESPRAECH\s+= (.+)", _sidecar_env())
+    assert found is not None
+    values = ["", "aus", "An", "AN", " an", "an ", "1", "true", "an"]
+    script = f"$r = @($({found[1].strip()}))\n" + "\n".join(
+        f"$env:LEARNING_GESPRAECH = '{v}'; $r += $({found[1].strip()})" for v in values) + "\n$r -join ','"
+    run = subprocess.run(
+        ["powershell", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True,
+        stdin=subprocess.DEVNULL, timeout=60, check=True,
+        env={k: v for k, v in os.environ.items() if k != "LEARNING_GESPRAECH"})
+    assert run.stdout.strip() == ",".join(["aus"] * 9 + ["an"])
+
+
+@pytest.mark.parametrize("broken", [False, True])
+def test_main_starts_the_conversation_and_survives_its_failure(monkeypatch, caplog, broken: bool) -> None:
+    import uvicorn
+
+    calls: list[str] = []
+
+    def start() -> None:
+        calls.append("gespraech")
+        if broken:
+            raise RuntimeError("GEHEIM")
+
+    for name in ("_load_env_fallback", "require_service_key", "starte_melder", "starte_abholer"):
+        monkeypatch.setattr(server, name, lambda: None)
+    monkeypatch.setattr(server, "resolve_host_port", lambda: ("127.0.0.1", 8139))
+    monkeypatch.setattr(server, "require_token", lambda: "t" * 40)
+    monkeypatch.setattr(server, "register_tools", lambda _s: None)
+    monkeypatch.setattr(server, "build_app", lambda *_a, **_k: object())
+    monkeypatch.setattr(arbeiter, "starte_gespraech", start)
+    monkeypatch.setattr(uvicorn, "run", lambda app, **kwargs: calls.append("uvicorn"))
+
+    server.main()
+
+    assert calls == ["gespraech", "uvicorn"]
+    assert ("RuntimeError" in caplog.text) is broken and "GEHEIM" not in caplog.text
 
 
 def test_main_starts_uvicorn_without_proxy_headers(monkeypatch) -> None:

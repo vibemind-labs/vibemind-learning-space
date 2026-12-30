@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from typing import Any
 from uuid import uuid4
 
 import pytest
@@ -14,6 +15,7 @@ from spaces.learning.services.werkstatt.autor import (
     grobentwurf_erzeugen,
 )
 from spaces.learning.services.werkstatt.inhalt import Grobentwurf, inhalt_lesen
+from spaces.learning.tests.unit.test_aufgabenbild import BILD, HOCHGELADEN, offen, skizze
 from spaces.learning.tests.unit.test_werkstatt_pruefung import (
     REFS_2,
     SRC,
@@ -267,6 +269,56 @@ async def test_zitate_aus_der_modellausgabe_zaehlen_nicht() -> None:
     assert erg.inhalt["citation_ids"] == [] and erg.zitate == []
     assert erg.inhalt["lektion"]["claims"][0]["citation_ids"] == []
     assert "claim_uncited" in codes(erg.befunde)
+
+
+KI_BILD: dict[str, Any] = {
+    "image": "/lernsequenz-medien/bild-fedcba9876543210.jpg", "width": 1024, "height": 768, "titel": "Besprechung",
+    "herkunft": "ki", "beschreibung": "Personen an einem Tisch", "modell": "flux2-klein",
+}
+
+
+def _mit_bild(bild: dict[str, Any] | None, aufgabe=offen, **over) -> AufgabeAusgabe:
+    inhalt = aufgabe(bild=bild, citation_ids=["S1"], **{"lektion": lektion(), **over})
+    return AufgabeAusgabe(schema_version="werkstatt-aufgabe-v1", aufgabe=inhalt_lesen(inhalt))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("grundlage", "antwort", "bleibt"), [
+    (None, HOCHGELADEN, None),  # the task was only an idea so far
+    (offen(), HOCHGELADEN, None),
+    (offen(), BILD, None),
+    (quiz(), HOCHGELADEN, None),  # a kind that has no picture
+    (offen(bild=HOCHGELADEN), BILD, HOCHGELADEN),
+    (offen(bild=HOCHGELADEN), {**HOCHGELADEN, "image": BILD["image"]}, HOCHGELADEN),
+    (offen(bild=BILD), {**BILD, "titel": "Anders", "lizenz": "CC0"}, BILD),
+    (offen(bild=HOCHGELADEN), None, None),
+    (offen(bild=HOCHGELADEN), HOCHGELADEN, HOCHGELADEN),
+    (offen(bild=BILD), BILD, BILD),
+])
+async def test_bild_kommt_nur_aus_der_grundlage(
+    grundlage: dict[str, Any] | None, antwort: dict[str, Any] | None, bleibt: dict[str, Any] | None
+) -> None:
+    fake = _Fake(_mit_bild(antwort), _sauber_pruefer())
+    erg = await _ausformulieren(fake, kind="open", vorherige=grundlage)
+    erwartet = inhalt_lesen(offen(bild=bleibt)).model_dump(mode="json")["bild"]
+    assert erg.inhalt["bild"] == erwartet and erg.befunde == []
+    # The checker is shown what is stored.
+    assert fake.invocations[-1].input_payload["aufgabe"]["bild"] == erwartet
+
+
+@pytest.mark.asyncio
+async def test_auch_die_reparatur_bringt_kein_anderes_bild() -> None:
+    schlecht = lektion(body="Aufgabe 1: Benennen Sie die Teile.")
+    fake = _Fake(_mit_bild(BILD, lektion=schlecht), _mit_bild(BILD), _sauber_pruefer())
+    erg = await _ausformulieren(fake, kind="open", vorherige=offen(bild=HOCHGELADEN))
+    assert len(fake.calls) == 3 and erg.inhalt["bild"]["image"] == HOCHGELADEN["image"]
+
+
+@pytest.mark.asyncio
+async def test_bild_der_grundlage_das_der_neue_typ_nicht_tragen_darf_faellt_weg() -> None:
+    fake = _Fake(_mit_bild(BILD, skizze), _sauber_pruefer())
+    erg = await _ausformulieren(fake, kind="sketch", vorherige=offen(bild=KI_BILD))
+    assert erg.inhalt["kind"] == "sketch" and erg.inhalt["bild"] is None
 
 
 _NUR_FUER_DEN_SERVER = {"chunk_id", "chunk_content_hash", "source_content_hash", "source_id", "source_revision", "locator"}

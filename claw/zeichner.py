@@ -25,6 +25,7 @@ _PNG = b"\x89PNG\r\n\x1a\n"
 _UMLAUT = str.maketrans({"ä": "ae", "ö": "oe", "ü": "ue", "ß": "ss"})
 # Variables that make Graphviz look for pictures or fonts in folders of our choosing; never passed on.
 _NICHT_ERBEN = frozenset({"GV_FILE_PATH", "GDFONTPATH", "DOTFONTPATH", "SERVER_NAME"})
+_EIGENE = "LEARNING_"  # our own settings, keys among them: no business of the drawing program
 
 
 class ZeichnerFehler(RuntimeError):
@@ -47,7 +48,10 @@ def rendern(dot: str, art: str) -> bytes:
     programm = dot_pfad()
     if programm is None:
         raise ZeichnerFehler("Graphviz ist auf diesem Rechner nicht eingerichtet")
-    umgebung = {name: wert for name, wert in os.environ.items() if name.upper() not in _NICHT_ERBEN}
+    umgebung = {
+        name: wert for name, wert in os.environ.items()
+        if name.upper() not in _NICHT_ERBEN and not name.upper().startswith(_EIGENE)
+    }
     try:
         lauf = subprocess.run(  # noqa: S603 - fixed program, fixed arguments, text only on stdin
             [programm, f"-T{art}"], input=dot.encode("utf-8"), capture_output=True, timeout=FRIST_S,

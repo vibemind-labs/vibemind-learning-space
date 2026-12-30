@@ -173,11 +173,16 @@ def test_rendern_ruft_graphviz_mit_frist_und_ohne_dateizugriff(monkeypatch: pyte
 
     monkeypatch.setattr(zeichner, "dot_pfad", lambda: "C:/x/dot.exe")
     monkeypatch.setattr(zeichner.subprocess, "run", run)
+    monkeypatch.setenv("LEARNING_VIBEMIND_SERVICE_KEY", KEY)
+    monkeypatch.setenv("LEARNING_RUNDE_MARKE", "ab" * 32)
     assert zeichner.rendern("digraph G {}", "png") == b"bild"
     assert gesehen["befehl"] == ["C:/x/dot.exe", "-Tpng"] and gesehen["input"] == b"digraph G {}"
     assert gesehen["timeout"] == zeichner.FRIST_S == 10 and gesehen["capture_output"] is True
     # Der Text kommt über die Eingabe, nie als Datei; die Umgebung nennt Graphviz keinen Bildordner.
     assert "GV_FILE_PATH" not in gesehen["env"] and "GDFONTPATH" not in gesehen["env"]
+    # Schlüssel und Marke gehen das Zeichenprogramm nichts an.
+    assert not [name for name in gesehen["env"] if name.upper().startswith("LEARNING_")]
+    assert "PATH" in {name.upper() for name in gesehen["env"]}
     with pytest.raises(zeichner.ZeichnerFehler):
         zeichner.rendern("digraph G {}", "pdf")
 

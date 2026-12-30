@@ -1,8 +1,10 @@
 """Werkstatt HTTP API: courses, tasks and numbered versions (Fassungen).
 
 Every route needs the author role. Writes also need `X-Werkstatt-Author`, the name that ends
-up as `author_ref` on a version. No route waits for a model: `grobentwurf` and `ausformulieren`
-only create a job that the Werkstatt worker picks up; the caller polls `/auftraege/{id}`.
+up as `author_ref` on a version; in a round of the course agent it is the person of the round
+(`runden_waechter`). No answer names a person: it says "mensch" instead. No route waits for a
+model: `grobentwurf` and `ausformulieren` only create a job that the Werkstatt worker picks up;
+the caller polls `/auftraege/{id}`.
 
 Release (Freigabe): an author prepares it (`POST /kurse/{id}/freigabe`, compared with the last
 release, at the LearnHouse revision read right then); only the publisher role releases it
@@ -15,17 +17,22 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
-import re
 from pathlib import Path
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import Annotated, Any, Literal
 
-from fastapi import APIRouter, Depends, Header, status
+from fastapi import APIRouter, Depends, Query, Request, status
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 from sqlalchemy.orm import Session, sessionmaker
 
+from spaces.learning.deployment.runden_waechter import (
+    Schreiber,
+    in_runde,
+    nicht_erlaubt,
+    schreiber,
+)
 from spaces.learning.deployment.vibemind_auth import (
     ROLE_AUTHOR,
     ROLE_PUBLISHER,
@@ -51,7 +58,14 @@ from spaces.learning.services.werkstatt.freigabe import (
     katalog_nachholen,
 )
 from spaces.learning.services.evaluation.code_tests import Erlaubnis, Regel
-from spaces.learning.services.werkstatt.inhalt import Fach, fach_aus, fassungs_art, inhalt_lesen
+from spaces.learning.services.werkstatt.gespraech import GespraechStore
+from spaces.learning.services.werkstatt.inhalt import (
+    AufgabeInhalt,
+    Fach,
+    fach_aus,
+    fassungs_art,
+    inhalt_lesen,
+)
 from spaces.learning.services.werkstatt.katalog import WerkstattKatalog
 from spaces.learning.services.werkstatt.models import WerkstattAufgabe
 from spaces.learning.services.werkstatt.pruefung import (
@@ -61,7 +75,12 @@ from spaces.learning.services.werkstatt.pruefung import (
     pruefer_befunde_behalten,
     quellen_aufloesen,
 )
-from spaces.learning.services.werkstatt.store import WerkstattKonflikt, WerkstattStore
+from spaces.learning.services.werkstatt.store import (
+    EGAL,
+    ReihenfolgeKonflikt,
+    WerkstattKonflikt,
+    WerkstattStore,
+)
 from spaces.learning.services.werkstatt.uebernahme import (
     EntwurfNichtLesbar,
     NichtVeroeffentlicht,
@@ -77,9 +96,11 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/v1/werkstatt")
 Context = Annotated[VibeMindRequestContext, Depends(vibemind_context)]
 
-AUTHOR_HEADER = "X-Werkstatt-Author"
-_AUTHOR = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
+Schreibend = Annotated[Schreiber, Depends(schreiber)]
 _UNPROCESSABLE = 422  # the Starlette constant was renamed between releases
+
+_PERSONENFELDER = frozenset({"author_ref", "owner_ref", "angefordert_von"})
+_MASCHINEN = frozenset({"claw", "werkstatt-modell"})
 
 Kind = Literal["quiz", "open", "case", "cloze", "ordering", "matching", "number", "sketch", "code"]
 
@@ -114,19 +135,47 @@ def _artifact_store(factory: sessionmaker[Session]) -> CourseFactoryArtifactStor
     return CourseFactoryArtifactStore(factory, artifact_root=Path(root))
 
 
-def _autor(
-    author: Annotated[str, Header(alias=AUTHOR_HEADER, max_length=256)] = "",
-) -> str:
-    if not _AUTHOR.match(author):
-        raise ApiError(status.HTTP_400_BAD_REQUEST, "autor_fehlt", f"{AUTHOR_HEADER} is required")
-    return author
+def _maschine_oder_mensch(wert: Any) -> str:
+    return wert if isinstance(wert, str) and wert in _MASCHINEN else "mensch"
 
 
-Autor = Annotated[str, Depends(_autor)]
+def _ohne_personen(wert: Any) -> Any:
+    """For an answer: at any depth, who wrote something is only named if it was a machine."""
+    if isinstance(wert, dict):
+        return {
+            k: _maschine_oder_mensch(v) if k in _PERSONENFELDER else _ohne_personen(v)
+            for k, v in wert.items()
+        }
+    if isinstance(wert, list):
+        return [_ohne_personen(v) for v in wert]
+    return wert
+
+
+def _hat_nullzeichen(wert: Any) -> bool:
+    offen = [wert]
+    while offen:
+        teil = offen.pop()
+        if isinstance(teil, str):
+            if "\x00" in teil:
+                return True
+        elif isinstance(teil, dict):
+            offen.extend(teil.keys())
+            offen.extend(teil.values())
+        elif isinstance(teil, list):
+            offen.extend(teil)
+    return False
 
 
 class _Body(BaseModel):
     model_config = ConfigDict(extra="forbid")
+
+    @model_validator(mode="before")
+    @classmethod
+    def _nullzeichen(cls, wert: Any) -> Any:
+        """PostgreSQL stores no NUL, neither in text nor in JSON."""
+        if _hat_nullzeichen(wert):
+            raise ValueError("NUL is not allowed")
+        return wert
 
 
 class KursAnlegen(_Body):
@@ -148,6 +197,8 @@ class KursAendern(_Body):
     title: str | None = Field(default=None, min_length=1, max_length=300)
     default_kind: Kind | None = None
     reihenfolge: list[str] | None = Field(default=None, max_length=2_000)
+    # The order the caller has seen; required in a round.
+    reihenfolge_erwartet: list[str] | None = Field(default=None, max_length=2_000)
     # Replaces the whole rule list for programming tasks; effective with the next release.
     code_regeln: dict[Erlaubnis, Regel] | None = None
 
@@ -171,7 +222,9 @@ class AufgabeAendern(_Body):
 
 
 class Zurueckholen(_Body):
-    number: int = Field(ge=1)
+    number: int | None = Field(ge=1)  # None: a mere idea, which has no version
+    # The newest version the caller has seen, None for an idea; has to be there in a round.
+    based_on: int | None = Field(default=None, ge=1)
 
 
 class FreigabeAnfordern(_Body):
@@ -193,10 +246,21 @@ def _konflikt(context: VibeMindRequestContext, neueste: dict[str, Any]) -> JSONR
             "message": "Die Aufgabe wurde inzwischen geaendert",
             "retryable": False,
             "correlation_id": str(context.correlation_id),
-            "neueste": neueste,
+            "neueste": _ohne_personen(neueste),
         },
         status_code=status.HTTP_409_CONFLICT,
     )
+
+
+def _wird_gebaut() -> ApiError:
+    return _fehler(
+        status.HTTP_409_CONFLICT, "wird_gebaut",
+        "Die Aufgabe wird gerade gebaut, bitte warten, bis der Auftrag fertig ist",
+    )
+
+
+def _basis_fehlt(feld: str) -> ApiError:
+    return _fehler(_UNPROCESSABLE, "basis_fehlt", f"In einer Runde ist {feld} noetig")
 
 
 def _aufgabe(task_id: str, *, schreibend: bool = False) -> WerkstattAufgabe:
@@ -222,6 +286,13 @@ def _kurs(course_id: str) -> dict[str, Any]:
     return kurs
 
 
+def _kurs_sicht(course_id: str, *, runde: bool) -> dict[str, Any]:
+    kurs = _ohne_personen(_kurs(course_id))
+    if runde:
+        del kurs["owner_ref"], kurs["source_provenance"]
+    return kurs
+
+
 def _provenance(kurs: dict[str, Any]) -> tuple[SourceProvenance, ...]:
     return tuple(
         SourceProvenance(source_id=str(p["source_id"]), revision=int(p["revision"]),
@@ -234,7 +305,7 @@ def _provenance(kurs: dict[str, Any]) -> tuple[SourceProvenance, ...]:
 
 
 @router.post("/kurse", status_code=status.HTTP_202_ACCEPTED)
-def kurs_anlegen(body: KursAnlegen, context: Context, autor: Autor) -> dict[str, str]:
+def kurs_anlegen(body: KursAnlegen, context: Context, wer: Schreibend) -> dict[str, str]:
     context.require(ROLE_AUTHOR)
     runtime = _runtime()
     try:
@@ -253,7 +324,7 @@ def kurs_anlegen(body: KursAnlegen, context: Context, autor: Autor) -> dict[str,
                 {"source_id": p.source_id, "revision": p.revision, "content_hash": p.content_hash}
                 for p in provenance
             ],
-            owner_ref=autor, fach=body.fach,
+            owner_ref=wer.author_ref, fach=body.fach,
         )
     except ValueError as error:
         raise _fehler(status.HTTP_409_CONFLICT, "kurs_existiert", "Der Kurs existiert schon") from error
@@ -265,7 +336,7 @@ def kurs_anlegen(body: KursAnlegen, context: Context, autor: Autor) -> dict[str,
 
 @router.post("/kurse/{course_id}/grobentwurf", status_code=status.HTTP_202_ACCEPTED)
 def grobentwurf_neu(
-    course_id: str, context: Context, autor: Autor, body: GrobentwurfNeu | None = None
+    course_id: str, context: Context, wer: Schreibend, body: GrobentwurfNeu | None = None
 ) -> dict[str, str]:
     """Queue the rough draft again, e.g. after a failed job; only while the course has no
     tasks and no rough draft is waiting or running."""
@@ -294,13 +365,13 @@ def _snapshots(runtime: Any, course_id: str, source_ids: tuple[str, ...]) -> Any
 
 
 @router.post("/kurse/{course_id}/uebernehmen", status_code=status.HTTP_201_CREATED)
-def kurs_uebernehmen_route(course_id: str, context: Context, autor: Autor) -> dict[str, Any]:
+def kurs_uebernehmen_route(course_id: str, context: Context, wer: Schreibend) -> dict[str, Any]:
     context.require(ROLE_AUTHOR)
     runtime = _runtime()
     try:
         return kurs_uebernehmen(
             runtime.store, _artifact_store(runtime.session_factory), runtime.session_factory,
-            course_id, author_ref=autor,
+            course_id, author_ref=wer.author_ref,
             quellen_laden=lambda cid, ids: _snapshots(runtime, cid, ids),
         )
     except NichtVeroeffentlicht as error:
@@ -320,7 +391,7 @@ def kurs_uebernehmen_route(course_id: str, context: Context, autor: Autor) -> di
 
 
 @router.post("/kurse/{course_id}/herkunft-nachtragen")
-def herkunft_nachtragen_route(course_id: str, context: Context, autor: Autor) -> dict[str, Any]:
+def herkunft_nachtragen_route(course_id: str, context: Context, wer: Schreibend) -> dict[str, Any]:
     """Fill the LearnHouse origin keys of a course taken over before they were remembered."""
     context.require(ROLE_AUTHOR)
     runtime = _runtime()
@@ -344,28 +415,61 @@ def herkunft_nachtragen_route(course_id: str, context: Context, autor: Autor) ->
 
 
 @router.get("/kurse/{course_id}")
-def kurs_lesen(course_id: str, context: Context) -> dict[str, Any]:
+def kurs_lesen(course_id: str, context: Context, request: Request) -> dict[str, Any]:
     context.require(ROLE_AUTHOR)
-    return _kurs(course_id)
+    return _kurs_sicht(course_id, runde=in_runde(request))
 
 
-@router.patch("/kurse/{course_id}")
-def kurs_aendern(course_id: str, body: KursAendern, context: Context, autor: Autor) -> dict[str, Any]:
+_IN_RUNDE_AENDERBAR = {"title", "reihenfolge", "reihenfolge_erwartet"}
+
+
+@router.patch("/kurse/{course_id}", response_model=None)
+def kurs_aendern(
+    course_id: str, body: KursAendern, context: Context, wer: Schreibend
+) -> dict[str, Any] | JSONResponse:
     context.require(ROLE_AUTHOR)
+    if wer.runde is not None:
+        if not body.model_dump(exclude_none=True).keys() <= _IN_RUNDE_AENDERBAR:
+            raise nicht_erlaubt()
+        if body.reihenfolge is not None and body.reihenfolge_erwartet is None:
+            raise _basis_fehlt("reihenfolge_erwartet")
+        if body.title is not None and body.reihenfolge is not None:
+            # Two transactions: the round could end between them.
+            raise _fehler(
+                _UNPROCESSABLE, "invalid_request",
+                "In einer Runde geht nur eines auf einmal: Titel oder Reihenfolge",
+            )
     _kurs(course_id)
     store = _runtime().store
     if body.reihenfolge is not None:
         # First: it can fail, and a refused request must change nothing.
         try:
-            store.reihenfolge_setzen(course_id, body.reihenfolge)
+            store.reihenfolge_setzen(
+                course_id, body.reihenfolge, runde=wer.runde,
+                erwartet=EGAL if body.reihenfolge_erwartet is None else body.reihenfolge_erwartet,
+            )
+        except ReihenfolgeKonflikt as konflikt:
+            return JSONResponse(
+                {
+                    "code": "reihenfolge_konflikt",
+                    "message": "Die Reihenfolge wurde inzwischen geaendert",
+                    "retryable": False,
+                    "correlation_id": str(context.correlation_id),
+                    "aktuelle": konflikt.aktuelle,
+                },
+                status_code=status.HTTP_409_CONFLICT,
+            )
         except ValueError as error:
             raise _fehler(
                 _UNPROCESSABLE, "reihenfolge_unvollstaendig",
                 "Die Reihenfolge muss alle Aufgaben des Kurses genau einmal nennen",
             ) from error
-    store.kurs_aendern(
-        course_id, title=body.title, default_kind=body.default_kind, code_regeln=body.code_regeln)
-    return _kurs(course_id)
+    if any(v is not None for v in (body.title, body.default_kind, body.code_regeln)):
+        store.kurs_aendern(
+            course_id, title=body.title, default_kind=body.default_kind,
+            code_regeln=body.code_regeln, runde=wer.runde,
+        )
+    return _kurs_sicht(course_id, runde=wer.runde is not None)
 
 
 # tasks
@@ -373,12 +477,13 @@ def kurs_aendern(course_id: str, body: KursAendern, context: Context, autor: Aut
 
 @router.post("/kurse/{course_id}/aufgaben", status_code=status.HTTP_201_CREATED)
 def aufgabe_anlegen(
-    course_id: str, body: AufgabeAnlegen, context: Context, autor: Autor
+    course_id: str, body: AufgabeAnlegen, context: Context, wer: Schreibend
 ) -> dict[str, Any]:
     context.require(ROLE_AUTHOR)
     try:
         return _runtime().store.aufgabe_anlegen(
-            course_id, chapter_title=body.chapter_title, summary=body.summary, position=body.position
+            course_id, chapter_title=body.chapter_title, summary=body.summary,
+            position=body.position, runde=wer.runde,
         )
     except LookupError as error:
         raise _fehler(status.HTTP_404_NOT_FOUND, "kurs_unbekannt", "Kurs nicht gefunden") from error
@@ -386,7 +491,7 @@ def aufgabe_anlegen(
 
 @router.post("/aufgaben/{task_id}/ausformulieren", status_code=status.HTTP_202_ACCEPTED, response_model=None)
 def ausformulieren(
-    task_id: str, body: Ausformulieren, context: Context, autor: Autor
+    task_id: str, body: Ausformulieren, context: Context, wer: Schreibend
 ) -> dict[str, str] | JSONResponse:
     context.require(ROLE_AUTHOR)
     aufgabe = _aufgabe(task_id, schreibend=True)
@@ -394,10 +499,16 @@ def ausformulieren(
     neueste = store.neueste(task_id)
     if (neueste["number"] if neueste else None) != body.based_on:
         return _konflikt(context, neueste or {})
-    auftrag = store.auftrag_anlegen(
-        aufgabe.course_id, kind="ausformulieren", task_id=task_id,
-        input={"based_on": body.based_on, "wunsch": body.wunsch, "kind": body.kind},
-    )
+    try:
+        auftrag = store.auftrag_anlegen(
+            aufgabe.course_id, kind="ausformulieren", task_id=task_id,
+            input={"based_on": body.based_on, "wunsch": body.wunsch, "kind": body.kind},
+            runde=wer.runde, person_ref=wer.author_ref if wer.runde else None,
+        )
+    except ValueError as error:
+        if str(error) != "wird_gebaut":
+            raise
+        raise _wird_gebaut() from error
     return {"auftrag_id": auftrag["id"]}
 
 
@@ -405,22 +516,15 @@ def _fach(kurs: dict[str, Any] | None) -> Fach:
     return fach_aus(kurs)
 
 
-def _katalog(kurs: dict[str, Any]) -> SourceCatalog:
-    """The course follows the current source state: re-pin its sources, then load the catalog."""
+def _katalog(kurs: dict[str, Any]) -> tuple[SourceCatalog, list[dict[str, Any]]]:
+    """The catalog of the current source state, and that state for `kurs_quellen_setzen`."""
     runtime = _runtime()
     try:
         provenance = current_provenance(
             runtime.session_factory, kurs["course_id"],
             tuple(p.source_id for p in _provenance(kurs)),
         )
-        runtime.store.kurs_quellen_setzen(
-            kurs["course_id"],
-            [
-                {"source_id": p.source_id, "revision": p.revision, "content_hash": p.content_hash}
-                for p in provenance
-            ],
-        )
-        return SourceCatalogLoader(runtime.session_factory).load(
+        katalog = SourceCatalogLoader(runtime.session_factory).load(
             course_id=kurs["course_id"], provenance=provenance
         )
     except ValueError as error:  # SourceNotReady, no chunks or too large
@@ -428,11 +532,36 @@ def _katalog(kurs: dict[str, Any]) -> SourceCatalog:
             status.HTTP_409_CONFLICT, "quellen_nicht_bereit",
             "Die Quellen des Kurses sind derzeit nicht bereit",
         ) from error
+    return katalog, [
+        {"source_id": p.source_id, "revision": p.revision, "content_hash": p.content_hash}
+        for p in provenance
+    ]
+
+
+def _bild_der_runde_pruefen(
+    course_id: str, inhalt: AufgabeInhalt, alt: dict[str, Any] | None
+) -> None:
+    """In a round, an uploaded picture has to come from a message of this course or be on the task
+    already. The agent may be talked into naming any other one."""
+    bild = getattr(inhalt, "bild", None)
+    if bild is None or bild.herkunft != "hochgeladen":
+        return
+    vorhanden = (alt or {}).get("bild") or {}
+    if bild.model_dump(mode="json", exclude_none=True) == {
+        k: v for k, v in vorhanden.items() if v is not None
+    }:
+        return
+    if not GespraechStore(_runtime().session_factory).bild_angehaengt(
+        course_id, image=bild.image, width=bild.width, height=bild.height
+    ):
+        raise _fehler(
+            _UNPROCESSABLE, "bild_unbekannt", "Dieses Bild haengt an keiner Nachricht dieses Kurses"
+        )
 
 
 @router.patch("/aufgaben/{task_id}", response_model=None)
 def aufgabe_aendern(
-    task_id: str, body: AufgabeAendern, context: Context, autor: Autor
+    task_id: str, body: AufgabeAendern, context: Context, wer: Schreibend
 ) -> dict[str, Any] | JSONResponse:
     context.require(ROLE_AUTHOR)
     aufgabe = _aufgabe(task_id, schreibend=True)
@@ -448,8 +577,10 @@ def aufgabe_aendern(
         raise _fehler(
             _UNPROCESSABLE, "inhalt_ungueltig", mit_grund("Der Inhalt der Aufgabe ist ungueltig.", error)
         ) from error
+    if wer.runde is not None:
+        _bild_der_runde_pruefen(aufgabe.course_id, inhalt, alt)
     kurs = store.kurs(aufgabe.course_id)
-    katalog = _katalog(kurs)
+    katalog, quellenstand = _katalog(kurs)
     # Raw S1 keys must not count as cited: resolve them against the catalog first.
     inhalt, _ = quellen_aufloesen(inhalt, katalog.model_refs, course_id=aufgabe.course_id)
     neu = inhalt.model_dump(mode="json")
@@ -458,9 +589,9 @@ def aufgabe_aendern(
         # Only the models' findings can stay, and they do not depend on the sources.
         vorherige = aktuelle_befunde(neueste, alle[:-1], fach=_fach(kurs), quellen=None)
     try:
-        return store.fassung_anlegen(
-            task_id, content=neu, based_on=body.based_on, author_ref=autor, reason=body.reason,
-            art=fassungs_art(alt, neu),
+        fassung = store.fassung_anlegen(
+            task_id, content=neu, based_on=body.based_on, author_ref=wer.author_ref,
+            reason=body.reason, art=fassungs_art(alt, neu), runde=wer.runde,
             findings=pruefer_befunde_behalten(
                 body.felder, vorherige,
                 list(aufgabe_pruefen(inhalt, sources=katalog.snapshots, fach=_fach(kurs))),
@@ -468,15 +599,34 @@ def aufgabe_aendern(
         )
     except WerkstattKonflikt as konflikt:
         return _konflikt(context, konflikt.neueste)
-    except ValueError as error:  # deleted between the check above and the write
+    except ValueError as error:
+        if str(error) == "wird_gebaut":
+            raise _wird_gebaut() from error
+        if str(error) != "aufgabe_geloescht":  # deleted between the check above and the write
+            raise
         raise _fehler(status.HTTP_409_CONFLICT, "aufgabe_geloescht", "Die Aufgabe ist geloescht") from error
+    # The course follows the sources its newest version was checked against; a refused change does not move it.
+    store.kurs_quellen_setzen(aufgabe.course_id, quellenstand)
+    return _ohne_personen(fassung)
 
 
-@router.delete("/aufgaben/{task_id}")
-def aufgabe_loeschen(task_id: str, context: Context, autor: Autor) -> dict[str, Any]:
+@router.delete("/aufgaben/{task_id}", response_model=None)
+def aufgabe_loeschen(
+    task_id: str, context: Context, wer: Schreibend,
+    based_on: Annotated[int | None, Query(ge=0)] = None,
+) -> dict[str, Any] | JSONResponse:
+    """`based_on` is the newest version the caller has seen, 0 for a mere idea; required in a round."""
     context.require(ROLE_AUTHOR)
     _aufgabe(task_id)
-    _runtime().store.aufgabe_loeschen(task_id, author_ref=autor)
+    if based_on is None and wer.runde is not None:
+        raise _basis_fehlt("based_on")
+    try:
+        _runtime().store.aufgabe_loeschen(
+            task_id, author_ref=wer.author_ref, runde=wer.runde,
+            based_on=EGAL if based_on is None else based_on or None,
+        )
+    except WerkstattKonflikt as konflikt:
+        return _konflikt(context, konflikt.neueste)
     return {"task_id": task_id, "deleted": True}
 
 
@@ -484,7 +634,7 @@ def aufgabe_loeschen(task_id: str, context: Context, autor: Autor) -> dict[str, 
 def fassungen(task_id: str, context: Context) -> dict[str, Any]:
     context.require(ROLE_AUTHOR)
     _aufgabe(task_id)
-    return {"fassungen": _runtime().store.fassungen(task_id)}
+    return {"fassungen": _ohne_personen(_runtime().store.fassungen(task_id))}
 
 
 @router.get("/aufgaben/{task_id}/vorschau")
@@ -506,36 +656,46 @@ def vorschau(task_id: str, context: Context, fassung: int | None = None) -> dict
 
 @router.post("/aufgaben/{task_id}/zurueckholen", response_model=None)
 def zurueckholen(
-    task_id: str, body: Zurueckholen, context: Context, autor: Autor
+    task_id: str, body: Zurueckholen, context: Context, wer: Schreibend
 ) -> dict[str, Any] | JSONResponse:
+    """An earlier version becomes the newest one again; with it, a deleted task or idea comes back."""
     context.require(ROLE_AUTHOR)
     aufgabe = _aufgabe(task_id)
+    basis = body.based_on if "based_on" in body.model_fields_set else EGAL
+    if basis is EGAL and wer.runde is not None:
+        raise _basis_fehlt("based_on")
     runtime = _runtime()
     alle = runtime.store.fassungen(task_id)
+    neueste = alle[-1] if alle else None
+    if basis is not EGAL and basis != (neueste["number"] if neueste else None):
+        return _konflikt(context, neueste or {})
     alt = next((f for f in alle if f["number"] == body.number), None)
-    if alt is None:
+    if alt is None and (alle or body.number is not None):
         raise _fehler(status.HTTP_404_NOT_FOUND, "fassung_unbekannt", "Fassung nicht gefunden")
     kurs = runtime.store.kurs(aufgabe.course_id)
     # Checked as the version it is about to become: the same content, brought back.
-    findings = aktuelle_befunde(
+    findings = [] if alt is None else aktuelle_befunde(
         {**alt, "art": "zurueckgeholt"}, alle, fach=_fach(kurs),
         quellen=quellen_lesen(runtime.session_factory, kurs),
     )
     try:
-        return runtime.store.zurueckholen(
-            task_id, body.number, author_ref=autor, findings=findings
+        neu = runtime.store.zurueckholen(
+            task_id, body.number, author_ref=wer.author_ref, findings=findings, based_on=basis,
+            runde=wer.runde,
         )
     except LookupError as error:
         raise _fehler(status.HTTP_404_NOT_FOUND, "fassung_unbekannt", "Fassung nicht gefunden") from error
     except WerkstattKonflikt as konflikt:
         return _konflikt(context, konflikt.neueste)
     except ValueError as error:
+        if str(error) == "nummer_fehlt":  # the idea got its first version meanwhile
+            return _konflikt(context, runtime.store.neueste(task_id) or {})
         if str(error) != "wird_gebaut":
             raise
-        raise _fehler(
-            status.HTTP_409_CONFLICT, "wird_gebaut",
-            "Die Aufgabe wird gerade gebaut, bitte erst zurueckholen, wenn der Auftrag fertig ist",
-        ) from error
+        raise _wird_gebaut() from error
+    if neu is None:
+        return {"task_id": task_id, "number": None, "deleted": False}
+    return _ohne_personen(neu)
 
 
 # jobs
@@ -550,7 +710,7 @@ def auftrag_lesen(auftrag_id: str, context: Context) -> dict[str, Any]:
         raise _fehler(status.HTTP_404_NOT_FOUND, "auftrag_unbekannt", "Auftrag nicht gefunden") from error
     return {
         "id": auftrag["id"], "kind": auftrag["kind"], "state": auftrag["state"],
-        "result": auftrag["result"], "error": auftrag["error"],
+        "result": _ohne_personen(auftrag["result"]), "error": auftrag["error"],
     }
 
 
@@ -616,12 +776,12 @@ def _freigabe_sicht(freigabe: dict[str, Any]) -> dict[str, Any]:
     sicht = {k: v for k, v in freigabe.items() if k != "manifest"}
     sicht["vergleich"] = {k: v for k, v in freigabe["vergleich"].items() if k != "fach"}
     sicht["blockiert"] = any(b.get("blockierend") for b in freigabe["befunde"])
-    return sicht
+    return _ohne_personen(sicht)
 
 
 @router.post("/kurse/{course_id}/freigabe", status_code=status.HTTP_201_CREATED)
 def freigabe_anfordern(
-    course_id: str, context: Context, autor: Autor, body: FreigabeAnfordern | None = None,
+    course_id: str, context: Context, wer: Schreibend, body: FreigabeAnfordern | None = None,
 ) -> dict[str, Any]:
     """Prepare a release: comparison with the last release, findings, and whether it blocks.
 
@@ -639,7 +799,8 @@ def freigabe_anfordern(
 
     try:
         vorbereitet = freigabe_vorbereiten(
-            runtime.store, course_id, autor=autor, learnhouse_revision=revision, entwurf=entwurf,
+            runtime.store, course_id, autor=wer.author_ref, learnhouse_revision=revision,
+            entwurf=entwurf,
             quellen=quellen_lesen(runtime.session_factory, kurs),
             neu_ausliefern=bool(body and body.neu_ausliefern),
         )

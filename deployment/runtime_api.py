@@ -11,7 +11,7 @@ from urllib.parse import urlparse
 from uuid import UUID
 
 import httpx
-from fastapi import FastAPI, Header, HTTPException, Request, status
+from fastapi import Depends, FastAPI, Header, HTTPException, Request, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
@@ -22,6 +22,7 @@ from spaces.learning.deployment.ansicht_routes import router as ansicht_router
 from spaces.learning.deployment.course_factory_routes import (
     router as course_factory_router,
 )
+from spaces.learning.deployment.gespraech_routes import arbeiter_router, seiten_router
 from spaces.learning.deployment.health import HealthService
 from spaces.learning.deployment.kursseite_routes import router as kursseite_router
 from spaces.learning.deployment.lernsequenz_routes import router as lernsequenz_router
@@ -29,6 +30,7 @@ from spaces.learning.deployment.bewertungen_routes import router as bewertungen_
 from spaces.learning.deployment.notizen_routes import router as notizen_router
 from spaces.learning.deployment.quellen_routes import router as quellen_router
 from spaces.learning.deployment.review_routes import router as review_router
+from spaces.learning.deployment.runden_waechter import runden_pruefung
 from spaces.learning.deployment.werkstatt_routes import router as werkstatt_router
 from spaces.learning.deployment.zeichnen_routes import router as zeichnen_router
 from spaces.learning.deployment.vibemind_auth import ApiError
@@ -45,6 +47,7 @@ from spaces.learning.services.ingestion.retrieval import (
     OpenFangEmbeddingGateway,
     embedding_dimension,
 )
+from spaces.learning.services.werkstatt.gespraech import RundeBeendet
 
 
 RETRIEVAL_KEY_ENV = "LEARNING_RETRIEVAL_SERVICE_KEY"
@@ -162,7 +165,9 @@ def _require_retrieval_key(supplied_key: str) -> None:
         )
 
 
-app = FastAPI(title="VibeMind Learning Runtime", version="1.1.0")
+app = FastAPI(
+    title="VibeMind Learning Runtime", version="1.1.0", dependencies=[Depends(runden_pruefung)]
+)
 app.include_router(course_factory_router)
 app.include_router(review_router)
 app.include_router(lernsequenz_router)
@@ -173,6 +178,8 @@ app.include_router(zeichnen_router)
 app.include_router(werkstatt_router)
 app.include_router(kursseite_router)
 app.include_router(ansicht_router)
+app.include_router(seiten_router)
+app.include_router(arbeiter_router)
 
 
 def _correlation(request: Request) -> UUID | None:
@@ -191,6 +198,13 @@ async def api_error(request: Request, error: ApiError) -> JSONResponse:
         correlation_id=_correlation(request),
     )
     return JSONResponse(body.model_dump(mode="json"), status_code=error.status_code)
+
+
+@app.exception_handler(RundeBeendet)
+async def runde_beendet(request: Request, _error: RundeBeendet) -> JSONResponse:
+    return await api_error(
+        request, ApiError(status.HTTP_409_CONFLICT, "runde_beendet", "Die Runde ist beendet")
+    )
 
 
 @app.exception_handler(RequestValidationError)

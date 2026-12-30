@@ -27,6 +27,7 @@ from spaces.learning.services.werkstatt.autor import (
     aufgabe_ausformulieren,
     grobentwurf_erzeugen,
 )
+from spaces.learning.services.werkstatt.gespraech import RundenBezug
 from spaces.learning.services.werkstatt.inhalt import Grobentwurf, fach_aus, fassungs_art
 from spaces.learning.services.werkstatt.store import WerkstattKonflikt, WerkstattStore
 
@@ -173,7 +174,9 @@ class WerkstattArbeiter:
         eingabe = auftrag["input"]
         aufgabe = next((a for a in kurs["aufgaben"] if a["task_id"] == task_id), None)
         if aufgabe is None:
-            raise _Fehler("aufgabe_unbekannt")
+            alle = self._store.aufgaben_alle(kurs["course_id"])
+            geloescht = any(a["task_id"] == task_id for a in alle)
+            raise _Fehler("aufgabe_geloescht" if geloescht else "aufgabe_unbekannt")
         vorherige = self._store.neueste(task_id)
         ergebnis = await aufgabe_ausformulieren(
             gateway,
@@ -196,14 +199,25 @@ class WerkstattArbeiter:
                 task_id,
                 content=inhalt,
                 based_on=eingabe.get("based_on"),
-                author_ref=AUTOR_REF,
+                author_ref=auftrag["person_ref"] or AUTOR_REF,
                 reason=eingabe.get("wunsch") or "Vom Modell ausformuliert",
                 art=fassungs_art(vorherige["content"] if vorherige else None, inhalt),
                 findings=list(ergebnis.befunde),
+                # The round has usually ended by now, so without its `marke`.
+                runde=RundenBezug(auftrag["runde_id"], None) if auftrag["runde_id"] else None,
             )
         except WerkstattKonflikt as konflikt:
-            raise _Fehler("konflikt", {"neueste": konflikt.neueste}) from konflikt
-        return {"fassung": fassung}
+            raise _Fehler("konflikt", {"neueste": _ohne_person(konflikt.neueste)}) from konflikt
+        except ValueError as error:
+            if str(error) != "aufgabe_geloescht":  # deleted while the model was writing
+                raise
+            raise _Fehler("aufgabe_geloescht") from error
+        return {"fassung": _ohne_person(fassung)}
+
+
+def _ohne_person(fassung: dict[str, Any]) -> dict[str, Any]:
+    """For the result of a job, which goes out as it is."""
+    return {k: v for k, v in fassung.items() if k != "author_ref"}
 
 
 _ARTEN: frozenset[str] = frozenset(get_args(Grobentwurf.model_fields["default_kind"].annotation))

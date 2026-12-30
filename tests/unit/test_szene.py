@@ -12,7 +12,7 @@ from spaces.learning.services.werkstatt.aufgabenbild import quellenzeile
 from spaces.learning.services.werkstatt.inhalt import inhalt_lesen
 from spaces.learning.services.werkstatt.katalog import _item_felder
 from spaces.learning.services.werkstatt.vorschau import vorschau
-from spaces.learning.tests.unit.test_aufgabenbild import BILD, offen, skizze
+from spaces.learning.tests.unit.test_aufgabenbild import BILD, HOCHGELADEN, offen, skizze
 from spaces.learning.tests.unit.test_diagramm import DIAGRAMM, EIGEN
 from spaces.learning.tests.unit.test_werkstatt_freigabe import _aufgabe, _befund, _store, _vorbereiten
 
@@ -81,12 +81,16 @@ def test_vorschau_zeigt_die_szene_mit_quellenzeile() -> None:
     assert v["bild"] == SZENE["image"] and v["text"].endswith("Bild: KI-erzeugt")
 
 
-def test_freigabe_weist_auf_ki_bilder_hin_ohne_zu_sperren(tmp_path: Path) -> None:
+def test_freigabe_weist_auf_ki_und_hochgeladene_bilder_hin_ohne_zu_sperren(tmp_path: Path) -> None:
     s = _store(tmp_path)
     _aufgabe(s, offen(bild=SZENE), kapitel="Kapitel 1")
     _aufgabe(s, offen(bild=BILD), kapitel="Kapitel 2")
     _aufgabe(s, offen(bild=EIGEN), kapitel="Kapitel 3")
+    _aufgabe(s, offen(bild=HOCHGELADEN), kapitel="Kapitel 4")
     r = _vorbereiten(s)
+    hochgeladen = _befund(r, "bild_hochgeladen")
+    assert len(hochgeladen) == 1 and hochgeladen[0]["blockierend"] is False and hochgeladen[0]["task_id"] is not None
+    assert "Kapitel 4" in hochgeladen[0]["text"] and "Rechte" in hochgeladen[0]["text"]
     hinweise = _befund(r, "bild_ki")
     assert len(hinweise) == 1 and hinweise[0]["blockierend"] is False
     assert "Kapitel 1" in hinweise[0]["text"] and "KI-erzeugt" in hinweise[0]["text"]

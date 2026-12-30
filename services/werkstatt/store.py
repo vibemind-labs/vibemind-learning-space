@@ -3,11 +3,19 @@
 A task keeps its id for good; every change is a new Fassung. Writing a Fassung checks the
 base against the newest number inside the same transaction, so two authors cannot both
 silently win.
+
+Writes to tasks and courses lock the rows before they compare anything, always in the order round,
+task, course; several tasks in the order of `task_id`. A write that moves tasks (`position`) locks
+all tasks of the course. The end of a job locks the job before the course. With `runde` the write is
+refused once the round has ended or was stopped, and what it changed is recorded in the same
+transaction.
 """
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+import logging
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
@@ -18,6 +26,12 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from spaces.learning.services.db.models import utc_now
 from spaces.learning.services.evaluation.code_tests import regeln_lesen
+from spaces.learning.services.werkstatt.gespraech import (
+    RundenBezug,
+    aenderung_merken,
+    ausformuliert_schreiben,
+    runde_sperren,
+)
 from spaces.learning.services.werkstatt.models import (
     WerkstattAuftrag,
     WerkstattAufgabe,
@@ -30,8 +44,14 @@ if TYPE_CHECKING:
     from spaces.learning.services.werkstatt.inhalt import Fach
     from spaces.learning.services.werkstatt.pruefung import Befund
 
-# Default of `based_on` in `zurueckholen`: the caller did not look at the newest version.
+logger = logging.getLogger(__name__)
+
+# Default of what a caller may say it has seen (`based_on`, `erwartet`, ...): it did not look.
 EGAL: Any = object()
+
+_OFFEN = ("queued", "running")
+# In the `input` of a job, but only for the worker (`naechster_auftrag`).
+_NUR_FUER_DEN_ARBEITER = ("runde_id", "person_ref")
 
 
 class WerkstattKonflikt(Exception):
@@ -40,6 +60,14 @@ class WerkstattKonflikt(Exception):
     def __init__(self, neueste: dict[str, Any]) -> None:
         super().__init__("fassung_veraltet")
         self.neueste = neueste
+
+
+class ReihenfolgeKonflikt(Exception):
+    """The order a write builds on is stale; `aktuelle` is the stored one."""
+
+    def __init__(self, aktuelle: list[str]) -> None:
+        super().__init__("reihenfolge_veraltet")
+        self.aktuelle = aktuelle
 
 
 def _iso(moment: datetime) -> str:
@@ -94,9 +122,70 @@ def _newest(session: Session, task_id: str) -> WerkstattFassung | None:
     ).first()
 
 
+def _runde_pruefen(session: Session, runde: RundenBezug | None) -> None:
+    """First step of a write. Background work (no `marke`) goes on after its round has ended."""
+    if runde is not None and runde.marke is not None:
+        runde_sperren(session, runde)
+
+
+def _aufgabe_gesperrt(session: Session, task_id: str) -> WerkstattAufgabe:
+    aufgabe = session.get(WerkstattAufgabe, task_id, with_for_update=True, populate_existing=True)
+    if aufgabe is None:
+        raise LookupError("aufgabe_unbekannt")
+    return aufgabe
+
+
+def _kurs_gesperrt(session: Session, course_id: str) -> WerkstattKurs:
+    kurs = session.get(WerkstattKurs, course_id, with_for_update=True, populate_existing=True)
+    if kurs is None:
+        raise LookupError("kurs_unbekannt")
+    return kurs
+
+
+def _frei_vom_bau(session: Session, task_id: str) -> None:
+    """Raises while the task, locked by the caller, waits to be written out or is being written."""
+    offen = session.scalars(
+        select(WerkstattAuftrag.id)
+        .where(WerkstattAuftrag.task_id == task_id, WerkstattAuftrag.kind == "ausformulieren",
+               WerkstattAuftrag.state.in_(_OFFEN))
+        .limit(1)
+    ).first()
+    if offen is not None:
+        raise ValueError("wird_gebaut")
+
+
+def _basis_pruefen(newest: WerkstattFassung | None, based_on: int | None) -> None:
+    if (newest.number if newest else None) != based_on:
+        # Without a version there is nothing newer to show: an empty dict says so.
+        raise WerkstattKonflikt(_fassung_dict(newest) if newest else {})
+
+
 class WerkstattStore:
     def __init__(self, session_factory: sessionmaker[Session]) -> None:
         self._sessions = session_factory
+
+    @contextmanager
+    def _aufgaben_verschieben(
+        self, course_id: str, runde: RundenBezug | None = None
+    ) -> Iterator[tuple[Session, WerkstattKurs]]:
+        """A transaction that may move tasks: the round, all tasks of the course and the course are
+        locked. Background work holds its task when it asks for the course, so locking a task only
+        after the course could deadlock."""
+        while True:
+            with self._sessions.begin() as session:
+                _runde_pruefen(session, runde)
+                aufgaben = select(WerkstattAufgabe.task_id).where(
+                    WerkstattAufgabe.course_id == course_id
+                )
+                gesperrt = set(session.scalars(
+                    aufgaben.order_by(WerkstattAufgabe.task_id).with_for_update()
+                ))
+                kurs = _kurs_gesperrt(session, course_id)
+                # No task can be added from here on. One added between the two locks is not locked:
+                # let go of everything and start again.
+                if gesperrt.issuperset(session.scalars(aufgaben)):
+                    yield session, kurs
+                    return
 
     # courses
 
@@ -200,13 +289,15 @@ class WerkstattStore:
     def kurs_aendern(
         self, course_id: str, *, title: str | None = None, default_kind: str | None = None,
         code_regeln: dict[str, Any] | None = None, fach: Fach | None = None,
+        runde: RundenBezug | None = None,
     ) -> dict[str, Any]:
         """`code_regeln` replaces the whole rule list (only what differs from "mit_frage" is kept); it
         reaches learners with the next release, not before."""
         with self._sessions.begin() as session:
-            kurs = session.get(WerkstattKurs, course_id)
-            if kurs is None:
-                raise LookupError("kurs_unbekannt")
+            _runde_pruefen(session, runde)
+            kurs = _kurs_gesperrt(session, course_id)
+            if runde is not None and title is not None and title != kurs.title:
+                aenderung_merken(session, runde, course_id=course_id, art="titel")
             if code_regeln is not None:
                 kurs.code_regeln = regeln_lesen(code_regeln)
             if title is not None:
@@ -231,10 +322,16 @@ class WerkstattStore:
     # tasks
 
     def aufgabe_anlegen(
-        self, course_id: str, *, chapter_title: str, summary: str, position: int | None = None
+        self, course_id: str, *, chapter_title: str, summary: str, position: int | None = None,
+        runde: RundenBezug | None = None,
     ) -> dict[str, Any]:
-        with self._sessions.begin() as session:
-            return self._aufgabe_einfuegen(session, course_id, chapter_title, summary, position)
+        with self._aufgaben_verschieben(course_id, runde) as (session, _):
+            aufgabe = self._aufgabe_einfuegen(session, course_id, chapter_title, summary, position)
+            if runde is not None:
+                aenderung_merken(
+                    session, runde, course_id=course_id, art="angelegt", task_id=aufgabe["task_id"]
+                )
+            return aufgabe
 
     def grobentwurf_anwenden(
         self, course_id: str, *, title: str, default_kind: str, kapitel: list[dict[str, Any]]
@@ -243,10 +340,7 @@ class WerkstattStore:
 
         kapitel is [{"title": str, "tasks": [{"summary": str}, ...]}, ...].
         """
-        with self._sessions.begin() as session:
-            kurs = session.get(WerkstattKurs, course_id)
-            if kurs is None:
-                raise LookupError("kurs_unbekannt")
+        with self._aufgaben_verschieben(course_id) as (session, kurs):
             kurs.title = title
             kurs.default_kind = default_kind
             kurs.updated_at = utc_now()
@@ -323,8 +417,10 @@ class WerkstattStore:
         Returns the number of tasks that changed."""
         geaendert = 0
         with self._sessions.begin() as session:
-            for task_id, (herkunft, lektion) in zuordnung.items():
-                aufgabe = session.get(WerkstattAufgabe, task_id)
+            for task_id, (herkunft, lektion) in sorted(zuordnung.items()):
+                aufgabe = session.get(
+                    WerkstattAufgabe, task_id, with_for_update=True, populate_existing=True
+                )
                 if aufgabe is None:
                     continue
                 neu = False
@@ -335,46 +431,62 @@ class WerkstattStore:
                 geaendert += neu
         return geaendert
 
-    def reihenfolge_setzen(self, course_id: str, task_ids: list[str]) -> None:
-        with self._sessions.begin() as session:
+    def reihenfolge_setzen(
+        self, course_id: str, task_ids: list[str], *, erwartet: list[str] = EGAL,
+        runde: RundenBezug | None = None,
+    ) -> None:
+        """`erwartet` is the order the caller has seen; if another one is stored, that is a
+        ReihenfolgeKonflikt."""
+        with self._aufgaben_verschieben(course_id, runde) as (session, _):
             aufgaben = {
                 a.task_id: a
                 for a in session.scalars(
-                    select(WerkstattAufgabe).where(
-                        WerkstattAufgabe.course_id == course_id, WerkstattAufgabe.deleted.is_(False)
-                    )
+                    select(WerkstattAufgabe)
+                    .where(WerkstattAufgabe.course_id == course_id, WerkstattAufgabe.deleted.is_(False))
+                    .order_by(WerkstattAufgabe.position, WerkstattAufgabe.created_at)
                 )
             }
+            aktuelle = list(aufgaben)
+            if erwartet is not EGAL and erwartet != aktuelle:
+                raise ReihenfolgeKonflikt(aktuelle)
             if len(task_ids) != len(set(task_ids)) or set(task_ids) != set(aufgaben):
                 raise ValueError("reihenfolge_unvollstaendig")
             for index, task_id in enumerate(task_ids):
                 aufgaben[task_id].position = index
+            if runde is not None and task_ids != aktuelle:
+                aenderung_merken(session, runde, course_id=course_id, art="reihenfolge")
 
     # versions
 
     def fassung_anlegen(
         self, task_id: str, *, content: dict[str, Any], based_on: int | None, author_ref: str,
-        reason: str, art: str, findings: list[dict[str, Any]],
+        reason: str, art: str, findings: list[dict[str, Any]], runde: RundenBezug | None = None,
     ) -> dict[str, Any]:
+        """A running round must wait for an open job of the task: ValueError("wird_gebaut")."""
         with self._sessions.begin() as session:
-            aufgabe = session.get(WerkstattAufgabe, task_id)
-            if aufgabe is None:
-                raise LookupError("aufgabe_unbekannt")
+            _runde_pruefen(session, runde)
+            aufgabe = _aufgabe_gesperrt(session, task_id)
             if aufgabe.deleted:
                 raise ValueError("aufgabe_geloescht")
-            return self._schreiben(
+            if runde is not None and runde.marke is not None:
+                _frei_vom_bau(session, task_id)
+            fassung = self._schreiben(
                 session, task_id, content=content, based_on=based_on, author_ref=author_ref,
                 reason=reason, art=art, findings=findings,
             )
+            if runde is not None:
+                aenderung_merken(
+                    session, runde, course_id=aufgabe.course_id, art="fassung", task_id=task_id,
+                    fassung=fassung["number"],
+                )
+            return fassung
 
     def _schreiben(
         self, session: Session, task_id: str, *, content: dict[str, Any], based_on: int | None,
         author_ref: str, reason: str, art: str, findings: list[dict[str, Any]],
     ) -> dict[str, Any]:
         newest = _newest(session, task_id)
-        if (newest.number if newest else None) != based_on:
-            # Without a version there is nothing newer to show: an empty dict says so.
-            raise WerkstattKonflikt(_fassung_dict(newest) if newest else {})
+        _basis_pruefen(newest, based_on)
         fassung = WerkstattFassung(
             id=str(uuid4()), task_id=task_id, number=(newest.number + 1) if newest else 1,
             based_on=based_on, author_ref=author_ref, reason=reason, art=art,
@@ -402,32 +514,32 @@ class WerkstattStore:
 
     def zurueckholen(
         self, task_id: str, number: int | None, *, author_ref: str,
-        findings: list[Befund], based_on: int | None = EGAL,
+        findings: list[Befund], based_on: int | None = EGAL, erwartet_geloescht: bool = EGAL,
+        runde: RundenBezug | None = None,
     ) -> dict[str, Any] | None:
         """Version `number` becomes the newest one again; a deleted task comes back with it.
 
         A mere idea has no version: `number=None` only undoes its deletion and returns None.
-        With `based_on`, a newer version than that one is a conflict. While the task is waiting to
-        be written out or being written: ValueError("wird_gebaut"), as that job builds on the
-        version of now."""
+        With `based_on`, a newer version than that one is a conflict; with `erwartet_geloescht`,
+        that the task was deleted or brought back meanwhile. While the task is waiting to be written
+        out or being written: ValueError("wird_gebaut"), as that job builds on the version of now."""
         with self._sessions.begin() as session:
-            aufgabe = session.get(WerkstattAufgabe, task_id)
-            if aufgabe is None:
-                raise LookupError("aufgabe_unbekannt")
-            offen = session.scalars(
-                select(WerkstattAuftrag.id)
-                .where(WerkstattAuftrag.task_id == task_id, WerkstattAuftrag.kind == "ausformulieren",
-                       WerkstattAuftrag.state.in_(("queued", "running")))
-                .limit(1)
-            ).first()
-            if offen is not None:
-                raise ValueError("wird_gebaut")
+            _runde_pruefen(session, runde)
+            aufgabe = _aufgabe_gesperrt(session, task_id)
+            _frei_vom_bau(session, task_id)
             newest = _newest(session, task_id)
+            if erwartet_geloescht is not EGAL and aufgabe.deleted != erwartet_geloescht:
+                raise WerkstattKonflikt(_fassung_dict(newest) if newest else {})
             if number is None:
                 if newest is not None:
                     raise ValueError("nummer_fehlt")
                 if based_on is not EGAL and based_on is not None:
                     raise WerkstattKonflikt({})
+                if runde is not None and aufgabe.deleted:
+                    aenderung_merken(
+                        session, runde, course_id=aufgabe.course_id, art="zurueckgeholt",
+                        task_id=task_id,
+                    )
                 aufgabe.deleted = False
                 return None
             alt = session.scalars(
@@ -439,19 +551,33 @@ class WerkstattStore:
                 raise LookupError("fassung_unbekannt")
             assert newest is not None  # `alt` exists, so there is at least one version
             aufgabe.deleted = False
-            return self._schreiben(
+            fassung = self._schreiben(
                 session, task_id, content=alt.content,
                 based_on=newest.number if based_on is EGAL else based_on,
                 author_ref=author_ref, reason=f"Fassung {number} zurückgeholt",
                 art="zurueckgeholt", findings=findings,
             )
+            if runde is not None:
+                aenderung_merken(
+                    session, runde, course_id=aufgabe.course_id, art="fassung", task_id=task_id,
+                    fassung=fassung["number"],
+                )
+            return fassung
 
-    def aufgabe_loeschen(self, task_id: str, *, author_ref: str) -> None:
+    def aufgabe_loeschen(
+        self, task_id: str, *, author_ref: str, based_on: int | None = EGAL,
+        runde: RundenBezug | None = None,
+    ) -> None:
         # Deleting only hides the task; its Fassungen stay and it can be brought back.
         with self._sessions.begin() as session:
-            aufgabe = session.get(WerkstattAufgabe, task_id)
-            if aufgabe is None:
-                raise LookupError("aufgabe_unbekannt")
+            _runde_pruefen(session, runde)
+            aufgabe = _aufgabe_gesperrt(session, task_id)
+            if based_on is not EGAL:
+                _basis_pruefen(_newest(session, task_id), based_on)
+            if runde is not None and not aufgabe.deleted:
+                aenderung_merken(
+                    session, runde, course_id=aufgabe.course_id, art="geloescht", task_id=task_id
+                )
             aufgabe.deleted = True
 
     def aufgaben_alle(self, course_id: str) -> list[dict[str, Any]]:
@@ -601,12 +727,27 @@ class WerkstattStore:
     # jobs (model work that outlives one HTTP request)
 
     def auftrag_anlegen(
-        self, course_id: str, *, kind: str, input: dict[str, Any], task_id: str | None = None
+        self, course_id: str, *, kind: str, input: dict[str, Any], task_id: str | None = None,
+        runde: RundenBezug | None = None, person_ref: str | None = None,
     ) -> dict[str, Any]:
+        """With `runde`, the end of the job becomes a message of the conversation; `person_ref` is
+        the author of what the job writes. A running round cannot queue a second job for a task:
+        ValueError("wird_gebaut")."""
+        eingabe = dict(input)
+        if runde is not None:
+            eingabe["runde_id"] = runde.runde_id
+        if person_ref is not None:
+            eingabe["person_ref"] = person_ref
         with self._sessions.begin() as session:
+            _runde_pruefen(session, runde)
+            if kind == "ausformulieren" and task_id is not None:
+                # Whoever writes to the task looks for open jobs under the same lock.
+                _aufgabe_gesperrt(session, task_id)
+                if runde is not None and runde.marke is not None:
+                    _frei_vom_bau(session, task_id)
             auftrag = WerkstattAuftrag(
                 id=str(uuid4()), course_id=course_id, task_id=task_id, kind=kind,
-                input=dict(input), state="queued",
+                input=eingabe, state="queued",
             )
             session.add(auftrag)
             session.flush()
@@ -619,9 +760,7 @@ class WerkstattStore:
         running; otherwise ValueError("grobentwurf_nicht_moeglich"). Check and insert share one
         transaction; the course row is locked so two requests cannot both queue one."""
         with self._sessions.begin() as session:
-            kurs = session.get(WerkstattKurs, course_id, with_for_update=True)
-            if kurs is None:
-                raise LookupError("kurs_unbekannt")
+            _kurs_gesperrt(session, course_id)
             aufgabe = session.scalars(
                 select(WerkstattAufgabe.task_id)
                 .where(WerkstattAufgabe.course_id == course_id, WerkstattAufgabe.deleted.is_(False))
@@ -632,7 +771,7 @@ class WerkstattStore:
                 .where(
                     WerkstattAuftrag.course_id == course_id,
                     WerkstattAuftrag.kind == "grobentwurf",
-                    WerkstattAuftrag.state.in_(("queued", "running")),
+                    WerkstattAuftrag.state.in_(_OFFEN),
                 )
                 .limit(1)
             ).first()
@@ -659,6 +798,7 @@ class WerkstattStore:
         The flip is a guarded UPDATE (`WHERE state = 'queued'`); only the caller whose UPDATE
         changed a row owns the job, so two threads or processes can never take the same one.
         Works the same on Postgres and SQLite; a lost race just tries the next candidate.
+        Only here a job carries `runde_id` and `person_ref` (None without a round or a person).
         """
         while True:
             with self._sessions.begin() as session:
@@ -677,7 +817,11 @@ class WerkstattStore:
                 ).rowcount
                 if geflippt == 1:
                     session.expire_all()
-                    return _auftrag_dict(session.get(WerkstattAuftrag, kandidat))
+                    auftrag = session.get_one(WerkstattAuftrag, kandidat)
+                    return {
+                        **_auftrag_dict(auftrag),
+                        **{k: auftrag.input.get(k) for k in _NUR_FUER_DEN_ARBEITER},
+                    }
 
     def auftrag_fertig(self, auftrag_id: str, result: dict[str, Any]) -> None:
         self._abschliessen(auftrag_id, "fertig", result=result, error=None)
@@ -688,31 +832,74 @@ class WerkstattStore:
         self._abschliessen(auftrag_id, "fehler", result=result, error=error)
 
     def haengende_auftraege_abbrechen(self) -> int:
-        """Jobs still `running` belong to a dead process: end them as `abgebrochen`."""
+        """Jobs still `running` belong to a dead process: end them as `abgebrochen`.
+
+        One transaction per course, as a message locks the course. A course that fails keeps its
+        jobs `running` until the next call; the others go on."""
+        with self._sessions() as session:
+            kurse = session.scalars(
+                select(WerkstattAuftrag.course_id)
+                .where(WerkstattAuftrag.state == "running").distinct()
+            ).all()
+        abgebrochen = 0
+        for course_id in kurse:
+            try:
+                abgebrochen += self._haengende_eines_kurses(course_id)
+            except Exception as error:  # only its type: the text can quote what was written
+                logger.error(
+                    "werkstatt_haengende_eines_kurses_fehlgeschlagen",
+                    extra={"kurs": course_id, "fehler": type(error).__name__},
+                )
+        return abgebrochen
+
+    def _haengende_eines_kurses(self, course_id: str) -> int:
         with self._sessions.begin() as session:
-            return session.execute(
-                update(WerkstattAuftrag)
-                .where(WerkstattAuftrag.state == "running")
-                .values(state="fehler", error="abgebrochen", finished_at=utc_now())
-            ).rowcount
+            auftraege = session.scalars(
+                select(WerkstattAuftrag)
+                .where(WerkstattAuftrag.course_id == course_id, WerkstattAuftrag.state == "running")
+                .order_by(WerkstattAuftrag.created_at, WerkstattAuftrag.id)
+                .with_for_update()
+            ).all()
+            for auftrag in auftraege:
+                self._beenden(session, auftrag, "fehler", result=None, error="abgebrochen")
+            return len(auftraege)
 
     def _abschliessen(
         self, auftrag_id: str, state: str, *, result: dict[str, Any] | None, error: str | None
     ) -> None:
+        """A job ends once: one that was aborted meanwhile stays as it is."""
         with self._sessions.begin() as session:
-            auftrag = session.get(WerkstattAuftrag, auftrag_id)
+            auftrag = session.get(
+                WerkstattAuftrag, auftrag_id, with_for_update=True, populate_existing=True
+            )
             if auftrag is None:
                 raise LookupError("auftrag_unbekannt")
-            auftrag.state = state
-            auftrag.result = result
-            auftrag.error = error
-            auftrag.finished_at = utc_now()
+            if auftrag.state not in _OFFEN:
+                return
+            self._beenden(session, auftrag, state, result=result, error=error)
+
+    def _beenden(
+        self, session: Session, auftrag: WerkstattAuftrag, state: str, *,
+        result: dict[str, Any] | None, error: str | None,
+    ) -> None:
+        """End a job; one of a round says so in the conversation, in the same transaction."""
+        auftrag.state = state
+        auftrag.result = result
+        auftrag.error = error
+        auftrag.finished_at = utc_now()
+        if auftrag.input.get("runde_id") and auftrag.task_id is not None:
+            fassung = (result or {}).get("fassung")
+            ausformuliert_schreiben(
+                session, course_id=auftrag.course_id, task_id=auftrag.task_id,
+                fassung=fassung["number"] if fassung else None, fehler=error,
+            )
 
 
 def _auftrag_dict(a: WerkstattAuftrag) -> dict[str, Any]:
     return {
         "id": a.id, "course_id": a.course_id, "task_id": a.task_id, "kind": a.kind,
-        "input": dict(a.input), "state": a.state,
+        "input": {k: v for k, v in a.input.items() if k not in _NUR_FUER_DEN_ARBEITER},
+        "state": a.state,
         "result": dict(a.result) if a.result is not None else None, "error": a.error,
         "created_at": _iso(a.created_at),
         "finished_at": _iso(a.finished_at) if a.finished_at else None,

@@ -1,4 +1,5 @@
-"""A picture on a task: either a copy from Wikimedia Commons or a diagram drawn from a list of boxes.
+"""A picture on a task: a copy from Wikimedia Commons, a diagram drawn from a list of boxes, a scene of
+the picture model or a picture a person uploaded.
 
 The picture itself is a stored copy in the media folder (`/lernsequenz-medien/bild-<hash>.<ext>`); this
 module only holds what is recorded next to it: for Commons the licence rule and the source line (title,
@@ -33,13 +34,14 @@ def lizenz_erlaubt(kurzname: str) -> bool:
 
 class Bild(_StrictDraft):
     """One picture of an open task or a drawing task. `herkunft` "commons": with what its licence asks us
-    to name. `herkunft` "diagramm": our own drawing, with the list it was drawn from and no licence."""
+    to name. `herkunft` "diagramm": our own drawing, with the list it was drawn from and no licence.
+    `herkunft` "hochgeladen": only its title; whoever attached it confirmed that it may be used."""
 
     image: str = Field(pattern=_BILDPFAD)
     width: int = Field(ge=1, le=10_000)
     height: int = Field(ge=1, le=10_000)
     titel: str = Field(min_length=1, max_length=300)
-    herkunft: Literal["commons", "diagramm", "ki"] = "commons"
+    herkunft: Literal["commons", "diagramm", "ki", "hochgeladen"] = "commons"
     urheber: str | None = Field(None, min_length=1, max_length=300)
     lizenz: str | None = Field(None, min_length=1, max_length=60)
     lizenz_url: str | None = Field(None, pattern=_HTTPS)
@@ -71,7 +73,11 @@ class Bild(_StrictDraft):
                 raise ValueError("Ein Bild von Wikimedia Commons trägt keine Bildbeschreibung für die Bild-KI")
             return self
         if any(wert is not None for wert in (*fremd, self.lizenz_url)):
-            raise ValueError("Ein eigenes oder erzeugtes Bild nennt weder Urheber noch Lizenz noch Dateiseite")
+            raise ValueError("Nur ein Bild von Wikimedia Commons nennt Urheber, Lizenz oder Dateiseite")
+        if self.herkunft == "hochgeladen":
+            if self.diagramm is not None or any(wert is not None for wert in erzeugt):
+                raise ValueError("Ein hochgeladenes Bild nennt nur seinen Titel")
+            return self
         if self.herkunft == "diagramm":
             if self.diagramm is None:
                 raise ValueError("Ein Diagramm braucht die Liste, aus der es gezeichnet wurde")
@@ -92,6 +98,8 @@ def quellenzeile(bild: Bild) -> str:
         return f"Diagramm: {bild.titel}, {EIGEN}"
     if bild.herkunft == "ki":
         return KI_ZEILE
+    if bild.herkunft == "hochgeladen":
+        return f"Bild: {bild.titel}"
     return f"Bild: {bild.titel}, {bild.urheber}, {bild.lizenz}, {HERKUNFT}"
 
 
@@ -103,6 +111,8 @@ def darstellung(bild: Bild) -> dict[str, Any]:
         quelle = {"titel": bild.titel, "eigen": True}
     elif bild.herkunft == "ki":
         quelle = {"ki": True}
+    elif bild.herkunft == "hochgeladen":
+        quelle = {"titel": bild.titel, "hochgeladen": True}
     else:
         quelle = {"titel": bild.titel, "urheber": bild.urheber, "lizenz": bild.lizenz,
                   "lizenz_url": bild.lizenz_url, "quelle_url": bild.quelle_url}

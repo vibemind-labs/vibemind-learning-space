@@ -90,9 +90,9 @@ class Env:
         assert antwort.status_code == 200, antwort.text
         return antwort.json()
 
-    def zurueck(self, task_id: str, number: Any, based_on: Any) -> Any:
+    def zurueck(self, task_id: str, number: Any, based_on: Any, **angaben: Any) -> Any:
         return self.ruf("POST", f"/{self.course_id}/aufgaben/{task_id}/zurueckholen",
-                        json={"number": number, "based_on": based_on})
+                        json={"number": number, "based_on": based_on, **angaben})
 
     def nummern(self, task_id: str) -> list[int]:
         return [f["number"] for f in self.store.fassungen(task_id)]
@@ -438,6 +438,22 @@ def test_geloeschte_aufgabe_zurueckholen(env: Env) -> None:
     assert env.zurueck(task_id, 1, 1).json() == {"fassung": 2}
     assert env.stand()["kapitel"][0]["aufgaben"][0]["fassung"] == 2
     assert _fehler(env.zurueck(task_id, 1, 1)) == (409, "konflikt")
+
+
+def test_inzwischen_geloeschte_aufgabe_bleibt_geloescht(env: Env) -> None:
+    env.kurs()
+    task_id = env.aufgabe(quiz(), quiz())
+    env.loeschen(task_id)
+    antwort = env.zurueck(task_id, 1, 2, geloescht=False)  # the page still showed it
+    assert _fehler(antwort) == (409, "konflikt")
+    assert antwort.json()["neueste"] == 2
+    assert env.nummern(task_id) == [1, 2] and env.ansehen(task_id)["geloescht"] is True
+    assert env.zurueck(task_id, 1, 2, geloescht=True).json() == {"fassung": 3}
+    assert _fehler(env.zurueck(task_id, 1, 3, geloescht=True)) == (409, "konflikt")
+    for ohne in ({}, {"geloescht": None}):  # a page that does not say what it saw
+        env.loeschen(task_id)
+        assert env.zurueck(task_id, 1, env.nummern(task_id)[-1], **ohne).status_code == 200
+        assert env.ansehen(task_id)["geloescht"] is False
 
 
 def test_unbekannte_fassung_zurueckholen(env: Env) -> None:

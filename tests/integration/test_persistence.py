@@ -25,9 +25,11 @@ from spaces.learning.contracts.outcomes import (
 )
 from spaces.learning.services.db.models import Base, LearningOutboxRecord
 from spaces.learning.services.adaptive_engine import models as adaptive_models  # noqa: F401
+from spaces.learning.services.bewertungen import models as bewertungen_models  # noqa: F401
 from spaces.learning.services.course_factory import models as course_factory_models  # noqa: F401
 from spaces.learning.services.ingestion import models as ingestion_models  # noqa: F401
 from spaces.learning.services.migration import models as migration_models  # noqa: F401
+from spaces.learning.services.werkstatt import gespraech_models  # noqa: F401
 from spaces.learning.services.werkstatt import models as werkstatt_models  # noqa: F401
 from spaces.learning.services.db.repository import (
     PersistenceConflict,
@@ -200,6 +202,7 @@ def test_core_migration_and_metadata_own_the_exact_prefixed_tables() -> None:
         "learning_adaptive_misconceptions",
         "learning_adaptive_review_items",
         "learning_adaptive_review_decisions",
+        "learning_vorbewertungen",
         "learning_migration_batches",
         "learning_migration_records",
         "learning_werkstatt_kurse",
@@ -207,6 +210,10 @@ def test_core_migration_and_metadata_own_the_exact_prefixed_tables() -> None:
         "learning_werkstatt_fassungen",
         "learning_werkstatt_auftraege",
         "learning_werkstatt_freigaben",
+        "learning_gespraech_nachrichten",
+        "learning_gespraech_runden",
+        "learning_gespraech_aenderungen",
+        "learning_gespraech_arbeiter",
     }
 
 

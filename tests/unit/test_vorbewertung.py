@@ -618,7 +618,7 @@ def test_migration_0020_legt_tabelle_an(tmp_path: Path) -> None:
         with engine.connect() as c:
             assert (
                 c.exec_driver_sql("SELECT version_num FROM learning_alembic_version").scalar_one()
-                == "0023_sitzung_herkunft"
+                == "0024_gespraech"
             )
         spalten = {col["name"] for col in inspect(engine).get_columns("learning_vorbewertungen")}
         assert spalten == {

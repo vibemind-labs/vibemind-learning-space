@@ -8,7 +8,7 @@ import asyncio
 from dataclasses import dataclass
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
 from spaces.learning.services.course_factory.chapter_verification import keyed_source_refs
 from spaces.learning.services.course_factory.model_gateway import (
@@ -18,7 +18,14 @@ from spaces.learning.services.course_factory.model_gateway import (
 )
 from spaces.learning.services.course_factory.verification import SourceSnapshot
 from spaces.learning.services.werkstatt.belege import nur_ueberschrift
-from spaces.learning.services.werkstatt.inhalt import AufgabeInhalt, Code, Fach, Grobentwurf, fach_aus
+from spaces.learning.services.werkstatt.inhalt import (
+    AufgabeInhalt,
+    Code,
+    Fach,
+    Grobentwurf,
+    fach_aus,
+    inhalt_lesen,
+)
 from spaces.learning.services.werkstatt.pruefung import (
     Befund,
     aufgabe_pruefen,
@@ -126,14 +133,28 @@ def _ohne_testlauf(inhalt: AufgabeInhalt) -> AufgabeInhalt:
     return inhalt
 
 
+def _bild_der_grundlage(inhalt: AufgabeInhalt, grundlage: dict[str, Any] | None) -> AufgabeInhalt:
+    """The author model may keep the picture of the version it builds on or leave it out. Any other
+    one gives way to that picture, or to none if there is none or the new kind cannot carry it."""
+    if getattr(inhalt, "bild", None) is None:
+        return inhalt
+    ohne = inhalt.model_copy(update={"bild": None})
+    try:
+        return inhalt_lesen({**ohne.model_dump(mode="json"), "bild": (grundlage or {}).get("bild")})
+    except ValidationError:
+        return ohne
+
+
 async def _autor(
-    gateway: ModelGateway, correlation_id: str, payload: dict[str, object], fach: Fach
+    gateway: ModelGateway, correlation_id: str, payload: dict[str, object], fach: Fach,
+    grundlage: dict[str, Any] | None,
 ) -> AufgabeInhalt:
     result = await gateway.generate(
         _invocation(_rolle("werkstatt_aufgabe", fach), correlation_id, payload), AufgabeAusgabe
     )
     # The model names sources only by S-key: citation objects it writes itself are ignored.
-    return result.output.aufgabe.model_copy(update={"zitate": []})
+    inhalt = result.output.aufgabe.model_copy(update={"zitate": []})
+    return _bild_der_grundlage(inhalt, grundlage)
 
 
 async def aufgabe_ausformulieren(
@@ -164,7 +185,8 @@ async def aufgabe_ausformulieren(
     fach = fach_aus(kurs)
 
     inhalt, zitate = quellen_aufloesen(
-        await _autor(gateway, correlation_id, payload, fach), source_refs, course_id=course_id
+        await _autor(gateway, correlation_id, payload, fach, vorherige),
+        source_refs, course_id=course_id,
     )
     # In a thread: a number task's check runs a child process (up to its time limit).
     inhalt = _ohne_testlauf(inhalt)
@@ -173,7 +195,8 @@ async def aufgabe_ausformulieren(
     if reparierbar:
         reparatur = {**payload, "reviewer_feedback": [b["text"] for b in reparierbar]}
         inhalt, zitate = quellen_aufloesen(
-            await _autor(gateway, correlation_id, reparatur, fach), source_refs, course_id=course_id
+            await _autor(gateway, correlation_id, reparatur, fach, vorherige),
+            source_refs, course_id=course_id,
         )
         inhalt = _ohne_testlauf(inhalt)
         befunde = await asyncio.to_thread(aufgabe_pruefen, inhalt, sources=sources, fach=fach)

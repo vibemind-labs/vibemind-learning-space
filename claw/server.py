@@ -301,6 +301,12 @@ def main() -> None:
         starte_abholer()  # nur im Claw-Prozess: nur hier kennt die Freigabeseite ihr Geheimnis
     except Exception as error:  # darf den Start nie verhindern
         logging.getLogger(__name__).warning("Freigabe-Abholer nicht gestartet (%s)", type(error).__name__)
+    try:
+        from spaces.learning.claw.runde import arbeiter
+
+        arbeiter.starte_gespraech()  # nur mit LEARNING_GESPRAECH=an
+    except Exception as error:  # darf den Start nie verhindern
+        logging.getLogger(__name__).warning("Kursgespraech nicht gestartet (%s)", type(error).__name__)
     uvicorn.run(build_app(server, token, port), **uvicorn_settings(host, port))
 
 
