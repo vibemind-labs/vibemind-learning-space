@@ -47,7 +47,8 @@ from spaces.learning.services.werkstatt.gespraech import (
     RundeBeendet,
     RundenBezug,
 )
-from spaces.learning.services.werkstatt.kursstand import aufgaben_titel, kursstand, kurze_zeile
+from spaces.learning.services.werkstatt.kursstand import kursstand
+from spaces.learning.services.werkstatt.titel import aufgaben_titel, kurze_zeile
 
 logger = logging.getLogger(__name__)
 

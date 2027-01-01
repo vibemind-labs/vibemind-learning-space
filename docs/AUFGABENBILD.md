@@ -10,7 +10,7 @@ kommt aus Wikimedia Commons und wird als Kopie abgelegt, zusammen mit Titel, Urh
 | Suchen | Learning-Claw (`werkstatt_bild_suchen`) | Suche bei Commons; zurück kommen nur Bilder mit freier Lizenz, je mit Dateiseite. |
 | Wählen | Inhaberin | Sie sieht sich die Dateiseiten an und nennt das Bild. Der Claw wählt nie selbst. |
 | Ablegen | Learning-Claw (`werkstatt_bild_setzen`) | Fragt Commons erneut nach genau dieser Datei, prüft die Lizenz, holt eine verkleinerte Fassung, legt sie im Medienordner ab und trägt `bild` als neue Fassung ein. |
-| Freigeben | Inhaberin | Das Bild erscheint in der Vorschau; für Lernende gilt es erst nach der Freigabe. Ein neues Bild ist eine Textkorrektur, der Lernstand bleibt. |
+| Freigeben | Inhaberin | Das Bild erscheint in der Vorschau; für Lernende gilt es erst nach der Freigabe. Ein neues Bild ist eine Textkorrektur; der Lernstand zum Thema bleibt, solange dort keine Aufgabe neu dazukommt, geändert oder gelöscht wird. |
 | Zeigen | Hülle | Das Bild steht auf der Fläche neben der Aufgabe, die Karte nennt die Quelle und verlinkt die Dateiseite. |
 
 ## Lizenzregel

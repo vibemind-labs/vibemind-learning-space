@@ -23,7 +23,7 @@ from spaces.learning.services.werkstatt.gespraech import GespraechStore, RundenB
 from spaces.learning.services.werkstatt.gespraech_models import GespraechAenderung, GespraechRunde
 from spaces.learning.services.werkstatt.store import WerkstattStore
 from spaces.learning.tests.integration.course_factory_api_support import SERVICE_KEY, ApiHarness, headers, sha256
-from spaces.learning.tests.integration.test_werkstatt_routes import quiz
+from spaces.learning.tests.integration.test_werkstatt_routes import _FakeLearnHouse, quiz
 from spaces.learning.tests.unit.test_aufgabenbild import BILD as COMMONS_BILD
 from spaces.learning.tests.unit.test_aufgabenbild import HOCHGELADEN, offen
 
@@ -39,7 +39,7 @@ _G = "spaces.learning.deployment.gespraech_routes"
 ERLAUBT = {
     *((_W, name) for name in (
         "kurs_lesen", "kurs_aendern", "aufgabe_anlegen", "ausformulieren", "aufgabe_aendern", "aufgabe_loeschen",
-        "fassungen", "vorschau", "zurueckholen",
+        "fassungen", "vorschau", "zurueckholen", "freigabe_vorschau",
     )),
     (_G, "stand"), (_G, "ende"), (_G, "auswahl"),
     ("spaces.learning.deployment.lernsequenz_routes", "upload_media"),
@@ -146,6 +146,28 @@ def test_genau_die_erlaubten_wege_kommen_durch(env: Env) -> None:
             else:
                 durch.add((route.endpoint.__module__, route.endpoint.__name__))
     assert durch == ERLAUBT
+
+
+def test_eine_runde_sieht_die_freigabe_nur_in_der_vorschau(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+    learnhouse = _FakeLearnHouse()
+    monkeypatch.setattr(werkstatt_routes, "_learnhouse", lambda: learnhouse)
+    env.store.aufgabe_loeschen(env.idee, author_ref=FREMD)
+    offen_ = env.ruf("POST", f"{WERKSTATT}/kurse/{env.kurs}/freigabe", kopf=None, json={}).json()["freigabe_id"]
+    vorschau = env.ruf("GET", f"{WERKSTATT}/kurse/{env.kurs}/freigabe-vorschau")
+    assert vorschau.status_code == 200, vorschau.text
+    assert [a["task_id"] for a in vorschau.json()["aufgaben"]] == [env.task]
+    assert "freigabe_id" not in vorschau.json()
+    assert _code(env.ruf("GET", f"{WERKSTATT}/kurse/{env.anderer}/freigabe-vorschau")) == (404, "kurs_unbekannt")
+    seite = f"/api/v1/kursseite/{env.kurs}/freigabe"
+    for pfad, body in (
+        (f"{WERKSTATT}/kurse/{env.kurs}/freigabe", {}),
+        (f"{WERKSTATT}/freigaben/{offen_}/freigeben", {"approval_ref": "x"}),
+        (seite, {}), (f"{seite}/{offen_}/freigeben", {}), (f"{seite}/uebungen", {}),
+    ):
+        assert _code(env.ruf("POST", pfad, json=body)) == (403, "in_runde_nicht_erlaubt"), pfad
+    (zeile,) = env.store.freigaben(env.kurs)
+    assert (zeile["id"], zeile["zustand"], zeile["approval_ref"]) == (offen_, "angefordert", None)
+    assert learnhouse.geschrieben == []
 
 
 def test_ein_neuer_weg_ist_in_einer_runde_gesperrt(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:

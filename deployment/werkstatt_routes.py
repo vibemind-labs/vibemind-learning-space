@@ -9,7 +9,8 @@ the caller polls `/auftraege/{id}`.
 Release (Freigabe): an author prepares it (`POST /kurse/{id}/freigabe`, compared with the last
 release, at the LearnHouse revision read right then); only the publisher role releases it
 (`POST /freigaben/{id}/freigeben`). The claw calls that only after the owner's click on its
-approval page. No model is involved.
+approval page. The course page has its own routes (`freigabe_routes`) on the same functions.
+`GET /kurse/{id}/freigabe-vorschau` only shows what would change. No model is involved.
 """
 
 from __future__ import annotations
@@ -17,6 +18,8 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from dataclasses import dataclass
 from functools import lru_cache
@@ -50,13 +53,19 @@ from spaces.learning.services.course_factory.learnhouse_gateway import (
     LearnHouseGatewayError,
     build_learnhouse_http_gateway,
 )
+from spaces.learning.services.course_factory.publisher import LearnHouseCourseReadback
 from spaces.learning.services.course_factory.repository import SourceProvenance
 from spaces.learning.services.werkstatt.befunde import aktuelle_befunde, quellen_lesen
 from spaces.learning.services.werkstatt.freigabe import (
+    Berechnung,
     freigabe_ausfuehren,
+    freigabe_berechnen,
+    freigabe_nachtragen,
     freigabe_vorbereiten,
     katalog_nachholen,
+    vergleich_sicht,
 )
+from spaces.learning.services.werkstatt.freigabe_ansicht import freigabe_ansicht, uebungen_bereit
 from spaces.learning.services.evaluation.code_tests import Erlaubnis, Regel
 from spaces.learning.services.werkstatt.gespraech import GespraechStore
 from spaces.learning.services.werkstatt.inhalt import (
@@ -99,7 +108,7 @@ Context = Annotated[VibeMindRequestContext, Depends(vibemind_context)]
 Schreibend = Annotated[Schreiber, Depends(schreiber)]
 _UNPROCESSABLE = 422  # the Starlette constant was renamed between releases
 
-_PERSONENFELDER = frozenset({"author_ref", "owner_ref", "angefordert_von"})
+_PERSONENFELDER = frozenset({"author_ref", "owner_ref", "angefordert_von", "approval_ref"})
 _MASCHINEN = frozenset({"claw", "werkstatt-modell"})
 
 Kind = Literal["quiz", "open", "case", "cloze", "ordering", "matching", "number", "sketch", "code"]
@@ -135,7 +144,9 @@ def _artifact_store(factory: sessionmaker[Session]) -> CourseFactoryArtifactStor
     return CourseFactoryArtifactStore(factory, artifact_root=Path(root))
 
 
-def _maschine_oder_mensch(wert: Any) -> str:
+def _maschine_oder_mensch(wert: Any) -> str | None:
+    if wert is None:  # nobody yet, as for a release that was never begun
+        return None
     return wert if isinstance(wert, str) and wert in _MASCHINEN else "mensch"
 
 
@@ -722,6 +733,14 @@ _FREIGABE_FEHLER = {
     "learnhouse_stand_veraltet": (
         status.HTTP_409_CONFLICT, "Der Kurs wurde in LearnHouse seit dem Vorbereiten geaendert",
     ),
+    "stand_veraltet": (
+        status.HTTP_409_CONFLICT,
+        "Der Kurs wurde seit dem Vorbereiten geaendert, bitte neu vorbereiten",
+    ),
+    "freigabe_abgelaufen": (
+        status.HTTP_409_CONFLICT,
+        "Der Vergleich ist aelter als zehn Minuten, bitte neu vorbereiten",
+    ),
     "fach_geaendert": (
         status.HTTP_409_CONFLICT,
         "Das Fach des Kurses wurde seit dem Vorbereiten geaendert, bitte neu vorbereiten",
@@ -734,6 +753,9 @@ _FREIGABE_FEHLER = {
         status.HTTP_409_CONFLICT, "Eine freigegebene Fassung fehlt, bitte neu vorbereiten",
     ),
     "freigabe_blockiert": (_UNPROCESSABLE, "Die Freigabe ist durch Befunde blockiert"),
+    "learnhouse_abgelehnt": (
+        _UNPROCESSABLE, "LearnHouse hat die Freigabe abgelehnt, es wurde nichts veröffentlicht",
+    ),
     "pruefung_nicht_moeglich": (
         status.HTTP_503_SERVICE_UNAVAILABLE,
         "Mindestens eine Aufgabe liess sich gerade nicht nachrechnen, bitte gleich erneut versuchen",
@@ -760,36 +782,46 @@ def _gateway_fehler(error: LearnHouseGatewayError) -> ApiError:
                    "oder ist nicht erreichbar")
 
 
-def _learnhouse_revision(gateway: Any, course_id: str, context: VibeMindRequestContext) -> int:
+def _learnhouse_kurs(
+    gateway: Any, course_id: str, correlation_id: str
+) -> LearnHouseCourseReadback:
+    """The course as it is in LearnHouse right now: its revision and its title."""
     # Sync routes run in a worker thread; the gateway opens a client per request, so
     # asyncio.run() per call is safe (as in the factory publisher).
     try:
-        kurs = asyncio.run(
-            gateway.read_course(course_id=course_id, correlation_id=str(context.correlation_id))
+        return asyncio.run(
+            gateway.read_course(course_id=course_id, correlation_id=correlation_id)
         )
     except LearnHouseGatewayError as error:
         raise _gateway_fehler(error) from error
-    return int(kurs.revision)
 
 
 def _freigabe_sicht(freigabe: dict[str, Any]) -> dict[str, Any]:
     sicht = {k: v for k, v in freigabe.items() if k != "manifest"}
-    sicht["vergleich"] = {k: v for k, v in freigabe["vergleich"].items() if k != "fach"}
+    sicht["vergleich"] = vergleich_sicht(freigabe["vergleich"])
     sicht["blockiert"] = any(b.get("blockierend") for b in freigabe["befunde"])
     return _ohne_personen(sicht)
 
 
-@router.post("/kurse/{course_id}/freigabe", status_code=status.HTTP_201_CREATED)
-def freigabe_anfordern(
-    course_id: str, context: Context, wer: Schreibend, body: FreigabeAnfordern | None = None,
-) -> dict[str, Any]:
-    """Prepare a release: comparison with the last release, findings, and whether it blocks.
+def freigabe_grundlage(
+    course_id: str, correlation_id: str, *, nachtragen: bool
+) -> tuple[dict[str, Any], LearnHouseCourseReadback, dict[str, Any]]:
+    """The course, how it is in LearnHouse right now, and what `freigabe_berechnen` needs of both.
 
-    `neu_ausliefern` releases an unchanged course again (only the presentation changed)."""
-    context.require(ROLE_AUTHOR)
+    `nachtragen` goes with every comparison that will be stored: a release LearnHouse took without
+    us learning of it is recorded first, the new comparison would discard it."""
     kurs = _kurs(course_id)
-    revision = _learnhouse_revision(_learnhouse(), course_id, context)
+    gateway = _learnhouse()
+    online = _learnhouse_kurs(gateway, course_id, correlation_id)
     runtime = _runtime()
+    if nachtragen:
+        try:
+            asyncio.run(freigabe_nachtragen(
+                runtime.store, gateway, course_id, learnhouse_revision=online.revision,
+                katalog=WerkstattKatalog(runtime.session_factory),
+            ))
+        except LearnHouseGatewayError as error:
+            raise _gateway_fehler(error) from error
 
     def entwurf() -> Any:
         # Only read for the first release of a taken-over course; failures are a hint there.
@@ -797,13 +829,16 @@ def freigabe_anfordern(
             _artifact_store(runtime.session_factory), runtime.session_factory, course_id
         )
 
+    return kurs, online, {
+        "learnhouse_titel": online.title, "entwurf": entwurf,
+        "quellen": quellen_lesen(runtime.session_factory, kurs),
+    }
+
+
+@contextmanager
+def freigabe_gleichzeitig_melden() -> Iterator[None]:
     try:
-        vorbereitet = freigabe_vorbereiten(
-            runtime.store, course_id, autor=wer.author_ref, learnhouse_revision=revision,
-            entwurf=entwurf,
-            quellen=quellen_lesen(runtime.session_factory, kurs),
-            neu_ausliefern=bool(body and body.neu_ausliefern),
-        )
+        yield
     except ValueError as error:
         if str(error) != "freigabe_gleichzeitig":
             raise
@@ -811,7 +846,42 @@ def freigabe_anfordern(
             status.HTTP_409_CONFLICT, "freigabe_gleichzeitig",
             "Gleichzeitig wurde eine andere Freigabe vorbereitet, bitte erneut versuchen",
         ) from error
-    return {**vorbereitet, "titel": kurs["title"], "learnhouse_revision": revision}
+
+
+def freigabe_zeigen(course_id: str, berechnung: Berechnung) -> dict[str, Any]:
+    """The comparison as the course page and its agent see it."""
+    runtime = _runtime()
+    katalog = WerkstattKatalog(runtime.session_factory)
+    return freigabe_ansicht(
+        berechnung, uebungen_fehlen=not uebungen_bereit(runtime.store, katalog, course_id)
+    )
+
+
+@router.get("/kurse/{course_id}/freigabe-vorschau")
+def freigabe_vorschau(course_id: str, context: Context) -> dict[str, Any]:
+    """What a release would change right now. Stores nothing, so it discards no open comparison
+    and gives nothing that could be released."""
+    context.require(ROLE_AUTHOR)
+    angaben = freigabe_grundlage(course_id, str(context.correlation_id), nachtragen=False)[2]
+    return freigabe_zeigen(course_id, freigabe_berechnen(_runtime().store, course_id, **angaben))
+
+
+@router.post("/kurse/{course_id}/freigabe", status_code=status.HTTP_201_CREATED)
+def freigabe_anfordern(
+    course_id: str, context: Context, wer: Schreibend, body: FreigabeAnfordern | None = None,
+) -> dict[str, Any]:
+    """Prepare a release: comparison with the last release, findings, and whether it blocks.
+    `neu_ausliefern` releases an unchanged course again (only the presentation changed)."""
+    context.require(ROLE_AUTHOR)
+    kurs, online, angaben = freigabe_grundlage(
+        course_id, str(context.correlation_id), nachtragen=True
+    )
+    with freigabe_gleichzeitig_melden():
+        vorbereitet = freigabe_vorbereiten(
+            _runtime().store, course_id, autor=wer.author_ref, learnhouse_revision=online.revision,
+            neu_ausliefern=bool(body and body.neu_ausliefern), **angaben,
+        )
+    return {**vorbereitet, "titel": kurs["title"], "learnhouse_revision": online.revision}
 
 
 @router.get("/kurse/{course_id}/freigaben")
@@ -821,17 +891,11 @@ def freigaben(course_id: str, context: Context) -> dict[str, Any]:
     return {"freigaben": [_freigabe_sicht(f) for f in _runtime().store.freigaben(course_id)]}
 
 
-@router.post("/freigaben/{freigabe_id}/freigeben")
-def freigeben(freigabe_id: str, body: Freigeben, context: Context) -> dict[str, Any]:
-    """Write the prepared release into LearnHouse, then the practice catalog of its revision."""
-    context.require(ROLE_PUBLISHER)
+def freigabe_schreiben(
+    freigabe: dict[str, Any], *, approval_ref: str, correlation_id: str
+) -> dict[str, Any]:
+    """Write a prepared release into LearnHouse, then the practice catalog of its revision."""
     runtime = _runtime()
-    try:
-        freigabe = runtime.store.freigabe(freigabe_id)
-    except LookupError as error:
-        raise _fehler(
-            status.HTTP_404_NOT_FOUND, "freigabe_unbekannt", "Freigabe nicht gefunden"
-        ) from error
     gateway = _learnhouse()
     try:
         # The same checks run again inside; checked here first so a refused release never
@@ -840,10 +904,14 @@ def freigeben(freigabe_id: str, body: Freigeben, context: Context) -> dict[str, 
             raise ValueError("freigabe_nicht_offen")
         if any(b.get("blockierend") for b in freigabe["befunde"]):
             raise ValueError("freigabe_blockiert")
-        revision = _learnhouse_revision(gateway, freigabe["course_id"], context)
+        online = _learnhouse_kurs(gateway, freigabe["course_id"], correlation_id)
         ergebnis = asyncio.run(freigabe_ausfuehren(
-            runtime.store, gateway, freigabe_id, approval_ref=body.approval_ref,
-            learnhouse_revision=revision, katalog=WerkstattKatalog(runtime.session_factory),
+            runtime.store, gateway, freigabe["id"], approval_ref=approval_ref,
+            learnhouse_revision=online.revision, learnhouse_titel=online.title,
+            nachlesen=lambda: gateway.read_course(
+                course_id=freigabe["course_id"], correlation_id=correlation_id
+            ),
+            katalog=WerkstattKatalog(runtime.session_factory),
             quellen=quellen_lesen(
                 runtime.session_factory, runtime.store.kurs(freigabe["course_id"])
             ),
@@ -857,8 +925,23 @@ def freigeben(freigabe_id: str, body: Freigeben, context: Context) -> dict[str, 
         raise _fehler(bekannt[0], str(error), bekannt[1]) from error
     logger.info(
         "werkstatt_freigegeben",
-        extra={"freigabe_id": freigabe_id, "course_id": freigabe["course_id"],
+        extra={"freigabe_id": freigabe["id"], "course_id": freigabe["course_id"],
                "learnhouse_revision": ergebnis["learnhouse_revision"]},
+    )
+    return ergebnis
+
+
+@router.post("/freigaben/{freigabe_id}/freigeben")
+def freigeben(freigabe_id: str, body: Freigeben, context: Context) -> dict[str, Any]:
+    context.require(ROLE_PUBLISHER)
+    try:
+        freigabe = _runtime().store.freigabe(freigabe_id)
+    except LookupError as error:
+        raise _fehler(
+            status.HTTP_404_NOT_FOUND, "freigabe_unbekannt", "Freigabe nicht gefunden"
+        ) from error
+    ergebnis = freigabe_schreiben(
+        freigabe, approval_ref=body.approval_ref, correlation_id=str(context.correlation_id)
     )
     return {"freigabe_id": freigabe_id, **ergebnis}
 

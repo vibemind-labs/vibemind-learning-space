@@ -26,13 +26,9 @@ from spaces.learning.deployment.werkstatt_routes import _Body as _WerkstattBody
 from spaces.learning.services.werkstatt.ansicht_link import ansicht_url
 from spaces.learning.services.werkstatt.befunde import aktuelle_befunde, blockierende, quellen_lesen
 from spaces.learning.services.werkstatt.inhalt import Fach, fach_aus
-from spaces.learning.services.werkstatt.kursstand import (
-    aufgaben_art,
-    aufgaben_in_arbeit,
-    aufgaben_titel,
-    kursstand,
-)
+from spaces.learning.services.werkstatt.kursstand import aufgaben_in_arbeit, kursstand
 from spaces.learning.services.werkstatt.store import EGAL, WerkstattKonflikt
+from spaces.learning.services.werkstatt.titel import aufgaben_art, aufgaben_titel
 from spaces.learning.services.werkstatt.uebernahme import (
     EntwurfNichtLesbar,
     NichtVeroeffentlicht,

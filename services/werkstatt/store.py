@@ -706,17 +706,31 @@ class WerkstattStore:
                 raise ValueError("freigabe_nicht_offen")
             freigabe.zustand = "verworfen"
 
+    def freigabe_begonnen(self, freigabe_id: str, approval_ref: str) -> None:
+        """Note who releases, right before the first write: from here on LearnHouse may have it.
+        The release stays `angefordert`; one that no longer is raises `freigabe_nicht_offen`."""
+        with self._sessions.begin() as session:
+            begonnen = session.execute(
+                update(WerkstattFreigabe)
+                .where(WerkstattFreigabe.id == freigabe_id,
+                       WerkstattFreigabe.zustand == "angefordert")
+                .values(approval_ref=approval_ref)
+            ).rowcount
+            if begonnen != 1:
+                raise ValueError("freigabe_nicht_offen")
+
     def freigabe_markieren_freigegeben(
         self, freigabe_id: str, *, learnhouse_revision: int, approval_ref: str
     ) -> dict[str, Any]:
-        """`angefordert` -> `freigegeben`, once: the guarded UPDATE lets only one caller win."""
+        """-> `freigegeben`, once: the guarded UPDATE lets only one caller win. Also from
+        `verworfen`: a new comparison may discard a release LearnHouse is just taking."""
         with self._sessions.begin() as session:
             if session.get(WerkstattFreigabe, freigabe_id) is None:
                 raise LookupError("freigabe_unbekannt")
             gewonnen = session.execute(
                 update(WerkstattFreigabe)
                 .where(WerkstattFreigabe.id == freigabe_id,
-                       WerkstattFreigabe.zustand == "angefordert")
+                       WerkstattFreigabe.zustand != "freigegeben")
                 .values(zustand="freigegeben", learnhouse_revision=learnhouse_revision,
                         approval_ref=approval_ref, freigegeben_at=utc_now())
             ).rowcount

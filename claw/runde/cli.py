@@ -54,6 +54,7 @@ SCHRITTE = {
         "bild_entfernen": "Entfernt ein Bild",
         "diagramm_setzen": "Zeichnet ein Diagramm",
         "code_pruefen": "Prüft den Code",
+        "freigabe_vorschau": "Sieht nach, was eine Freigabe ändern würde",
     }.items()
 }
 

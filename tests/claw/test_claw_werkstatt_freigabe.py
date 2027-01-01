@@ -31,6 +31,7 @@ def _vorbereitet(blockiert: bool = False) -> dict[str, Any]:
     return {
         "freigabe_id": FREIGABE, "nummer": 3, "titel": "PowerShell Grundlagen",
         "learnhouse_revision": 7, "blockiert": blockiert, "nichts_zu_veroeffentlichen": False,
+        "letzte": "2026-12-01T10:00:00+00:00",
         "vergleich": {
             "neu": [{"task_id": "t1", "kapitel": "K1", "summary": "Dateien pruefen",
                      "fassung_alt": None, "fassung_neu": 1}],
@@ -126,6 +127,7 @@ def test_werkstatt_freigabe_anzeigen_gibt_dem_modell_kein_geheimnis(fake: Fake, 
     text = json.dumps(out)
     assert geheimnis not in text and "/freigabe/" not in text
     assert werkzeuge._freigaben.holen(geheimnis).approval_ref not in text
+    assert werkzeuge._freigaben.holen(geheimnis).inhalt["letzte"] == "2026-12-01T10:00:00+00:00"
     request = fake.requests[-1]
     assert request.headers["X-VibeMind-Roles"] == "learning.author"
     assert request.headers["X-Werkstatt-Author"] == "claw"
@@ -198,14 +200,14 @@ def test_werkstatt_freigeben_gibt_einmal_mit_publisher_rolle_frei(fake: Fake, br
 
 def test_werkstatt_freigeben_wartet_laenger_als_andere_aufrufe(fake: Fake, browser) -> None:
     # Preparing re-checks every task, releasing writes LearnHouse and the practice catalog: both
-    # can take longer than a normal request.
+    # can take longer than a normal request, and than checking one changed task.
     werkzeuge.werkstatt_freigabe_anzeigen(COURSE)
     vorbereiten = fake.requests[-1]
     werkzeuge.werkstatt_freigeben(_geheimnis(browser))
     freigeben = fake.requests[-1]
     assert freigeben.url.path.endswith("/freigeben")
-    assert freigeben.extensions["timeout"]["read"] == 120
-    assert vorbereiten.extensions["timeout"]["read"] == 120
+    assert freigeben.extensions["timeout"]["read"] == 180
+    assert vorbereiten.extensions["timeout"]["read"] == 180
     werkzeuge.werkstatt_kurs_zeigen(COURSE)
     assert fake.requests[-1].extensions["timeout"]["read"] == 30
 
@@ -242,6 +244,7 @@ def test_nicht_moegliche_pruefung_verbraucht_die_zustimmung_nicht(
     httpx.Response(503, text="kaputt"),
     httpx.Response(500, json={"code": "pruefung_nicht_moeglich", "message": "x"}),
     httpx.Response(422, json={"code": "freigabe_blockiert", "message": "x"}),
+    httpx.Response(422, json={"code": "learnhouse_abgelehnt", "message": "x"}),
 ])
 def test_andere_fehler_verbrauchen_die_zustimmung(fake: Fake, browser, antwort: httpx.Response) -> None:
     werkzeuge.werkstatt_freigabe_anzeigen(COURSE)
@@ -252,12 +255,22 @@ def test_andere_fehler_verbrauchen_die_zustimmung(fake: Fake, browser, antwort: 
         werkzeuge._freigaben.holen(geheimnis)
 
 
-def test_fachwechsel_nach_dem_vorbereiten_sagt_was_zu_tun_ist(fake: Fake, browser) -> None:
+@pytest.mark.parametrize("code, text", [
+    ("fach_geaendert", "Fach"), ("stand_veraltet", "seit dem Anzeigen"), ("freigabe_abgelaufen", "zehn Minuten"),
+])
+def test_ueberholte_freigabe_sagt_was_zu_tun_ist(fake: Fake, browser, code: str, text: str) -> None:
     werkzeuge.werkstatt_freigabe_anzeigen(COURSE)
-    fake.fehler = httpx.Response(409, json={"code": "fach_geaendert", "message": "x"})
+    fake.fehler = httpx.Response(409, json={"code": code, "message": "x"})
     antwort = werkzeuge.werkstatt_freigeben(_geheimnis(browser))
     assert antwort["ok"] is False
-    assert "Fach" in antwort["fehler"] and "erneut anzeigen" in antwort["fehler"]
+    assert text in antwort["fehler"] and "erneut anzeigen" in antwort["fehler"]
+
+
+def test_ablehnung_von_learnhouse_steht_auf_der_seite(fake: Fake, browser) -> None:
+    werkzeuge.werkstatt_freigabe_anzeigen(COURSE)
+    text = "LearnHouse hat die Freigabe abgelehnt, es wurde nichts veröffentlicht"
+    fake.fehler = httpx.Response(422, json={"code": "learnhouse_abgelehnt", "message": text})
+    assert werkzeuge.werkstatt_freigeben(_geheimnis(browser)) == {"ok": False, "fehler": text}
 
 
 def test_zurueckholen_wartet_auf_das_nachrechnen(fake: Fake) -> None:

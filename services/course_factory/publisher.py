@@ -68,6 +68,7 @@ class LearnHouseCourseReadback(_StrictModel):
     # "pending": a course without any factory draft yet (LearnHouse default).
     review_status: Literal["pending", "draft", "approved", "rejected"]
     published: bool
+    title: str | None = None
 
     @field_validator("course_id")
     @classmethod

@@ -22,6 +22,7 @@ from spaces.learning.deployment.ansicht_routes import router as ansicht_router
 from spaces.learning.deployment.course_factory_routes import (
     router as course_factory_router,
 )
+from spaces.learning.deployment.freigabe_routes import router as freigabe_router
 from spaces.learning.deployment.gespraech_routes import arbeiter_router, seiten_router
 from spaces.learning.deployment.health import HealthService
 from spaces.learning.deployment.kursseite_routes import router as kursseite_router
@@ -177,6 +178,7 @@ app.include_router(quellen_router)
 app.include_router(zeichnen_router)
 app.include_router(werkstatt_router)
 app.include_router(kursseite_router)
+app.include_router(freigabe_router)
 app.include_router(ansicht_router)
 app.include_router(seiten_router)
 app.include_router(arbeiter_router)

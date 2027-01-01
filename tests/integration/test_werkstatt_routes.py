@@ -12,6 +12,7 @@ from fastapi.testclient import TestClient
 
 from spaces.learning.deployment import runtime_api, werkstatt_routes
 from spaces.learning.deployment.vibemind_auth import SERVICE_KEY_ENV
+from spaces.learning.services.course_factory.learnhouse_gateway import LearnHouseGatewayError
 from spaces.learning.services.db.models import LearningArtifact
 from spaces.learning.services.ingestion.models import (
     LearningSource,
@@ -709,26 +710,38 @@ def test_grobentwurf_neu_rechte_kopf_und_unbekannter_kurs(env: Env) -> None:
 
 
 class _FakeLearnHouse:
-    """Stands in for the LearnHouse gateway: a course revision and the Werkstatt write."""
+    """Stands in for the LearnHouse gateway: a course revision and the Werkstatt write, which
+    answers a known release with its stored result."""
 
     def __init__(self, revision: int = 4) -> None:
         self.revision = revision
+        self.erledigt: dict[str, dict[str, Any]] = {}
+        self.fehler_danach = self.nicht_erreichbar = False
+        self.titel: str | None = "PowerShell Grundlagen"
         self.geschrieben: list[dict[str, Any]] = []
 
     async def read_course(self, *, course_id: str, correlation_id: str) -> Any:
         from types import SimpleNamespace
 
-        return SimpleNamespace(course_id=course_id, revision=self.revision)
+        return SimpleNamespace(course_id=course_id, revision=self.revision, title=self.titel)
 
     async def werkstatt_stand_schreiben(
         self, course_id: str, *, expected_revision: int, freigabe_id: str,
-        kapitel: list[dict[str, Any]], entfernen: list[str] | None = None,
+        kapitel: list[dict[str, Any]], entfernen: list[str] | None = None, titel: str | None = None,
     ) -> dict[str, Any]:
         self.geschrieben.append({"course_id": course_id, "expected_revision": expected_revision,
                                  "freigabe_id": freigabe_id, "kapitel": kapitel,
-                                 "entfernen": entfernen})
+                                 "entfernen": entfernen, "titel": titel})
+        if self.nicht_erreichbar:
+            raise LearnHouseGatewayError("LearnHouse is unavailable")
+        if freigabe_id in self.erledigt:
+            return self.erledigt[freigabe_id]
         self.revision = expected_revision + 1
-        return {"revision": self.revision, "aktualisiert": 0, "neu": 1, "unveroeffentlicht": 0}
+        self.erledigt[freigabe_id] = {
+            "revision": self.revision, "aktualisiert": 0, "neu": 1, "unveroeffentlicht": 0}
+        if self.fehler_danach:
+            raise LearnHouseGatewayError("LearnHouse is unavailable")
+        return self.erledigt[freigabe_id]
 
 
 @pytest.fixture()
@@ -769,7 +782,7 @@ def test_freigabe_vorbereiten_liefert_vergleich(env: Env, learnhouse: _FakeLearn
     body = response.json()
     assert body["titel"] == "PowerShell Grundlagen"
     assert body["learnhouse_revision"] == 4
-    assert body["nummer"] == 1 and body["blockiert"] is False
+    assert body["nummer"] == 1 and body["blockiert"] is False and body["letzte"] is None
     assert body["nichts_zu_veroeffentlichen"] is False
     (neu,) = body["vergleich"]["neu"]
     assert (neu["task_id"], neu["summary"], neu["fassung_alt"], neu["fassung_neu"]) == (
@@ -781,7 +794,38 @@ def test_freigabe_vorbereiten_liefert_vergleich(env: Env, learnhouse: _FakeLearn
     assert eintrag["id"] == body["freigabe_id"] and eintrag["zustand"] == "angefordert"
     assert eintrag["learnhouse_revision_vorher"] == 4 and eintrag["blockiert"] is False
     assert "manifest" not in eintrag
-    assert eintrag["vergleich"] == body["vergleich"] and "fach" not in body["vergleich"]
+    assert eintrag["vergleich"] == body["vergleich"]
+    assert not {"fach", "titel_stand", "titel"} & set(body["vergleich"])
+
+
+def test_freigaben_nennen_nicht_wer_freigab(env: Env, learnhouse: _FakeLearnHouse) -> None:
+    env.kurs()
+    _freigebbare_aufgabe(env)
+
+    def eintrag() -> dict[str, Any]:
+        (e,) = env.client.get(f"/api/v1/werkstatt/kurse/{env.course_id}/freigaben", headers=env.h()).json()["freigaben"]
+        return e
+
+    freigabe_id = _vorbereiten(env).json()["freigabe_id"]
+    # Nobody has begun it: it must not look approved.
+    assert (eintrag()["approval_ref"], eintrag()["angefordert_von"]) == (None, "mensch")
+    assert _freigeben(env, freigabe_id, roles="learning.publisher").status_code == 200
+    assert eintrag()["approval_ref"] == "mensch"
+
+
+def test_freigabe_zeigt_titel_und_fach_alt_und_neu(env: Env, learnhouse: _FakeLearnHouse) -> None:
+    env.kurs()
+    _freigebbare_aufgabe(env)
+    assert _freigeben(env, _vorbereiten(env).json()["freigabe_id"], roles="learning.publisher").status_code == 200
+    werkstatt_routes._runtime().store.kurs_aendern(env.course_id, fach="consulting")
+    learnhouse.titel = "Von Hand geändert"
+    body = _vorbereiten(env).json()
+    vergleich = body["vergleich"]
+    assert vergleich["titel"] == {"alt": "Von Hand geändert", "neu": "PowerShell Grundlagen"}
+    assert (vergleich["fach_vorher"], vergleich["fach"]) == ("terminal", "consulting")
+    assert "titel_stand" not in vergleich and body["nichts_zu_veroeffentlichen"] is False
+    liste = env.client.get(f"/api/v1/werkstatt/kurse/{env.course_id}/freigaben", headers=env.h()).json()
+    assert liste["freigaben"][0]["vergleich"] == vergleich
 
 
 def test_freigabe_vorbereiten_rechte_und_unbekannter_kurs(env: Env, learnhouse: _FakeLearnHouse) -> None:
@@ -852,6 +896,21 @@ def test_freigeben_bei_bewegter_learnhouse_revision_ist_409(env: Env, learnhouse
     assert learnhouse.geschrieben == []
 
 
+def test_freigeben_das_learnhouse_ablehnt_ist_422(
+    env: Env, learnhouse: _FakeLearnHouse, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def ablehnen(*_a: Any, **_k: Any) -> Any:
+        raise LearnHouseGatewayError("rejected with 422", status=422)
+
+    env.kurs()
+    _freigebbare_aufgabe(env)
+    freigabe_id = _vorbereiten(env).json()["freigabe_id"]
+    monkeypatch.setattr(learnhouse, "werkstatt_stand_schreiben", ablehnen)
+    response = _freigeben(env, freigabe_id, roles="learning.publisher")
+    assert response.status_code == 422 and response.json()["code"] == "learnhouse_abgelehnt"
+    assert response.json()["message"] == "LearnHouse hat die Freigabe abgelehnt, es wurde nichts veröffentlicht"
+
+
 def test_freigeben_nach_fachwechsel_ist_409(env: Env, learnhouse: _FakeLearnHouse) -> None:
     env.kurs()
     _freigebbare_aufgabe(env)
@@ -861,6 +920,62 @@ def test_freigeben_nach_fachwechsel_ist_409(env: Env, learnhouse: _FakeLearnHous
     assert response.status_code == 409 and response.json()["code"] == "fach_geaendert"
     assert "neu vorbereiten" in response.json()["message"]
     assert learnhouse.geschrieben == []
+
+
+def test_freigeben_nach_neuer_fassung_oder_zehn_minuten_ist_409(
+    env: Env, learnhouse: _FakeLearnHouse, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from datetime import timedelta
+
+    from spaces.learning.services.werkstatt import freigabe
+
+    env.kurs()
+    _freigebbare_aufgabe(env)
+    freigabe_id = _vorbereiten(env).json()["freigabe_id"]
+    werkstatt_routes._runtime().store.kurs_aendern(env.course_id, title="Anders")
+    response = _freigeben(env, freigabe_id, roles="learning.publisher")
+    assert response.status_code == 409 and response.json()["code"] == "stand_veraltet"
+    assert "neu vorbereiten" in response.json()["message"]
+    freigabe_id = _vorbereiten(env).json()["freigabe_id"]
+    echt = freigabe.utc_now
+    monkeypatch.setattr(freigabe, "utc_now", lambda: echt() + timedelta(seconds=601))
+    response = _freigeben(env, freigabe_id, roles="learning.publisher")
+    assert response.status_code == 409 and response.json()["code"] == "freigabe_abgelaufen"
+    assert learnhouse.geschrieben == []
+
+
+def test_freigeben_nach_neuem_titel_in_learnhouse_ist_409(env: Env, learnhouse: _FakeLearnHouse) -> None:
+    env.kurs()
+    _freigebbare_aufgabe(env)
+    learnhouse.titel = "Bisher"
+    freigabe_id = _vorbereiten(env).json()["freigabe_id"]
+    learnhouse.titel = "Von Hand"  # does not count up the revision
+    response = _freigeben(env, freigabe_id, roles="learning.publisher")
+    assert response.status_code == 409 and response.json()["code"] == "stand_veraltet"
+    assert learnhouse.geschrieben == []
+    learnhouse.titel = "Bisher"
+    assert _freigeben(env, freigabe_id, roles="learning.publisher").status_code == 200
+    assert learnhouse.geschrieben[0]["titel"] == "PowerShell Grundlagen"
+
+
+def test_neuer_vergleich_traegt_die_verlorene_freigabe_nach(env: Env, learnhouse: _FakeLearnHouse) -> None:
+    env.kurs()
+    _freigebbare_aufgabe(env)
+    freigabe_id = _vorbereiten(env).json()["freigabe_id"]
+    learnhouse.fehler_danach = True
+    assert _freigeben(env, freigabe_id, roles="learning.publisher").status_code == 502
+    runtime = werkstatt_routes._runtime()
+    # As long as LearnHouse cannot tell, nothing is discarded and there is no new comparison.
+    learnhouse.nicht_erreichbar = True
+    assert _vorbereiten(env).status_code == 502
+    (offen,) = runtime.store.freigaben(env.course_id)
+    assert offen["id"] == freigabe_id and offen["zustand"] == "angefordert"
+    learnhouse.nicht_erreichbar = False
+    neu = _vorbereiten(env)
+    assert neu.status_code == 201 and neu.json()["nichts_zu_veroeffentlichen"] is True
+    fertig = runtime.store.freigabe(freigabe_id)
+    assert (fertig["zustand"], fertig["learnhouse_revision"]) == ("freigegeben", 5)
+    assert werkstatt_routes.WerkstattKatalog(runtime.session_factory).hat_revision(env.course_id, 5)
 
 
 def test_freigeben_unbekannt_und_ungueltige_referenz(env: Env, learnhouse: _FakeLearnHouse) -> None:

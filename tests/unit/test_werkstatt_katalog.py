@@ -10,6 +10,7 @@ import pytest
 from sqlalchemy import create_engine, event, func, select
 from sqlalchemy.orm import Session, sessionmaker
 
+from spaces.learning.claw.freigabe_seite import _werkstatt_inhalt
 from spaces.learning.services.adaptive_engine.models import (
     AdaptiveConcept,
     AdaptiveItem,
@@ -403,6 +404,40 @@ async def test_freigabe_projiziert_katalog_der_neuen_revision(tmp_path):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("dazu", [None, "neu", "geaendert", "geloescht"])
+async def test_seite_am_rechner_verspricht_den_lernstand_nur_wo_er_bleibt(tmp_path, dazu):
+    # A text correction keeps the solution, but learner state belongs to the concept: another task
+    # of it that is new, changed or gone starts it anew.
+    factory = _factory(tmp_path)
+    s = _store(factory)
+    katalog = WerkstattKatalog(factory)
+    t1 = _aufgabe(s, _quiz("Welcher Befehl listet Dateien auf?", "k1"))
+    t2 = _aufgabe(s, _quiz("Welcher Befehl wechselt den Ordner?", "k1", ["b"]))
+    await _freigeben(s, katalog, 4)
+    _lernen(factory, 5)
+    assert _zeilen(factory, ConceptMastery, _konzept_id(factory, 5, "k1"))
+
+    _fassung(s, t1, _quiz("Mit welchem Befehl listen Sie Dateien auf?", "k1"), "textkorrektur")
+    if dazu == "neu":
+        _aufgabe(s, _quiz("Welcher Befehl zeigt den Ordner?", "k1", ["c"]))
+    elif dazu == "geaendert":
+        _fassung(s, t2, _quiz("Welcher Befehl wechselt den Ordner?", "k1", ["c"]), "neu")
+    elif dazu == "geloescht":
+        s.aufgabe_loeschen(t2, author_ref="kursleitung-a")
+    v = freigabe_vorbereiten(s, COURSE, autor="kursleitung-a", learnhouse_revision=5, quellen=QUELLEN)
+    r = await freigabe_ausfuehren(
+        s, FakeGateway(), v["freigabe_id"], approval_ref="klick", learnhouse_revision=5,
+        quellen=QUELLEN, katalog=katalog,
+    )
+
+    assert r["katalog"]["lernstand_uebernommen"] == (0 if dazu else 1)
+    assert bool(_zeilen(factory, ConceptMastery, _konzept_id(factory, 6, "k1"))) is (dazu is None)
+    seite = _werkstatt_inhalt(v)
+    assert "Textkorrektur (Lösung unverändert): 1" in seite
+    assert ("fängt der Lernstand zu diesem Thema neu an" in seite) is (dazu is not None)
+
+
+@pytest.mark.asyncio
 async def test_erste_freigabe_nach_uebernahme_behaelt_lernstand(tmp_path):
     # The taken-over course already had a catalog (revision 2) and learners on it; its tasks
     # came in as Fassung 1 ("uebernommen"), which is what that catalog held.
@@ -614,6 +649,45 @@ async def test_vorher_ist_letzter_katalog_mit_seiner_freigabe(tmp_path):
     assert dritte["katalog"]["lernstand_uebernommen"] == 1
     assert _zeilen(factory, ConceptMastery, _konzept_id(factory, 7, "k1"))
     assert _zeilen(factory, ConceptMastery, _konzept_id(factory, 7, "k2")) == []
+
+
+@pytest.mark.asyncio
+async def test_gleichzeitig_geschriebener_katalog_ist_vollstaendig_und_nicht_doppelt(tmp_path, monkeypatch):
+    factory = _factory(tmp_path)
+    s = _store(factory)
+    katalog = WerkstattKatalog(factory)
+    t1 = _aufgabe(s, _quiz("Welcher Befehl listet Dateien auf?", "k1"))
+    _aufgabe(s, _quiz("Welcher Befehl wechselt den Ordner?", "k2", ["b"]))
+    await _freigeben(s, katalog, 4)
+    _lernen(factory, 5)
+    vorher = _anzahl(factory)
+    _fassung(s, t1, _quiz("Mit welchem Befehl listen Sie Dateien auf?", "k1"), "textkorrektur")
+    schreiben, projizieren = WerkstattKatalog._katalog_schreiben, WerkstattKatalog.projizieren
+    aufrufe: list[tuple[Any, ...]] = []
+    ergebnis_des_anderen: list[dict[str, int]] = []
+
+    def merken(self, *a: Any, **k: Any) -> dict[str, int]:
+        aufrufe.append((a, k))
+        return projizieren(self, *a, **k)
+
+    def ueberholt(self, *a: Any, **k: Any) -> tuple[int, int]:
+        # Found no catalog; before it writes one, another call does, from start to end.
+        monkeypatch.setattr(WerkstattKatalog, "_katalog_schreiben", schreiben)
+        werte, namen = aufrufe[0]
+        ergebnis_des_anderen.append(projizieren(WerkstattKatalog(factory), *werte, **namen))
+        return schreiben(self, *a, **k)
+
+    monkeypatch.setattr(WerkstattKatalog, "projizieren", merken)
+    monkeypatch.setattr(WerkstattKatalog, "_katalog_schreiben", ueberholt)
+    zweite = await _freigeben(s, katalog, 5)
+
+    assert len(aufrufe) == 2 and "katalog_fehler" not in zweite
+    assert ergebnis_des_anderen == [{"items": 2, "konzepte": 2, "lernstand_uebernommen": 2}]
+    assert zweite["katalog"] == {"items": 0, "konzepte": 0, "lernstand_uebernommen": 0}
+    # Exactly once more of everything than on revision 5.
+    assert vorher["learning_adaptive_items"] == 2 and _anzahl(factory) == {k: 2 * n for k, n in vorher.items()}
+    for key in ("k1", "k2"):
+        assert len(_zeilen(factory, ConceptMastery, _konzept_id(factory, 6, key))) == 1
 
 
 @pytest.mark.asyncio

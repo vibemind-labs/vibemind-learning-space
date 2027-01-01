@@ -50,10 +50,11 @@ unten. Du veröffentlichst nie von dir aus.
   eine Aufgabe vorsieht, ist die Freigabe blockiert: nenne die Aufgabe und frage, ob die Aufgabe oder die Regel
   geändert werden soll.
 - Werkstatt-Freigabe: `werkstatt_freigabe_anzeigen` (zeigt den Vergleich mit der letzten Freigabe – neu, geändert,
-  Textkorrektur, gelöscht – und die Befunde; öffnet die Freigabe-Seite im Browser dieses Rechners und schickt der
-  Inhaberin, wenn eingerichtet, den Link aufs Handy). Du nennst den Vergleich, alle blockierenden Befunde und was
-  `link_geoeffnet` und `handy_link_gesendet` melden. Freigeben tut die Inhaberin selbst auf der Seite, einmal und
-  10 Minuten lang; ist `blockiert` wahr, geht es erst nach dem Beheben der Befunde und erneutem Anzeigen.
+  Textkorrektur, gelöscht, dazu Titel, Fach und Reihenfolge, wenn sie sich ändern – und die Befunde; öffnet die
+  Freigabe-Seite im Browser dieses Rechners und schickt der Inhaberin, wenn eingerichtet, den Link aufs Handy).
+  Du nennst den Vergleich, alle blockierenden Befunde und was `link_geoeffnet` und `handy_link_gesendet` melden.
+  Freigeben tut die Inhaberin selbst auf der Seite, einmal und 10 Minuten lang; ist `blockiert` wahr, geht es erst nach dem
+  Beheben der Befunde und erneutem Anzeigen.
 
 Übungs- und Zeichenwerkzeuge liefern in `daten`: `zustand`, `ergebnis` (der Inhalt) und `beleg` (Nachweis oder `null`).
 

@@ -95,6 +95,23 @@ async def test_gateway_rejects_unbounded_responses() -> None:
     await client.aclose()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("zusatz, titel", [({"title": "PowerShell"}, "PowerShell"), ({}, None)])
+async def test_gateway_reads_the_course_title(zusatz: dict[str, str], titel: str | None) -> None:
+    course_id = str(uuid4())
+    kurs = {"course_id": course_id, "revision": 5, "review_status": "approved", "published": True, **zusatz}
+    client = httpx.AsyncClient(
+        base_url="http://learnhouse-api:9000/api/v1/learning/",
+        transport=httpx.MockTransport(lambda request: httpx.Response(200, json={"course": kurs})),
+    )
+    gateway = LearnHouseHttpGateway(
+        "http://learnhouse-api:9000/api/v1/learning", "s" * 32, client=client
+    )
+    gelesen = await gateway.read_course(course_id=course_id, correlation_id=str(uuid4()))
+    assert (gelesen.revision, gelesen.title) == (5, titel)
+    await client.aclose()
+
+
 def test_gateway_survives_one_event_loop_per_call() -> None:
     # The application publishes via asyncio.run() per request; a client created
     # once kept pooled connections of the closed loop (live "Event loop is closed").
@@ -245,6 +262,59 @@ async def test_werkstatt_stand_schreiben_sendet_put() -> None:
         course_id, expected_revision=9, freigabe_id="f-5", kapitel=kapitel, math=False
     )
     assert "math" not in json.loads(requests[4].content)
+    # The title goes along only if it changed.
+    assert all("titel" not in json.loads(r.content) for r in requests)
+    await gateway.werkstatt_stand_schreiben(
+        course_id, expected_revision=9, freigabe_id="f-6", kapitel=kapitel, titel="Neuer Titel"
+    )
+    assert json.loads(requests[5].content)["titel"] == "Neuer Titel"
+    await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_nur_das_schreiben_des_standes_wartet_60_sekunden(monkeypatch) -> None:
+    grenzen: list[float] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        grenzen.append(request.extensions["timeout"]["read"])
+        return httpx.Response(500)
+
+    echt = httpx.AsyncClient
+    monkeypatch.setattr(
+        httpx, "AsyncClient", lambda **k: echt(transport=httpx.MockTransport(handler), **k)
+    )
+    gateway = LearnHouseHttpGateway("http://learnhouse-api:9000/api/v1/learning", "s" * 32)
+    with pytest.raises(LearnHouseGatewayError):
+        await gateway.werkstatt_stand_schreiben(
+            str(uuid4()), expected_revision=1, freigabe_id="f", kapitel=[]
+        )
+    with pytest.raises(LearnHouseGatewayError):
+        await gateway.read_course(course_id=str(uuid4()), correlation_id="c")
+    assert grenzen == [60.0, 15.0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("abbruch", [
+    httpx.RemoteProtocolError("peer closed connection"), httpx.ReadError("x"), httpx.ReadTimeout("x"),
+], ids=lambda e: type(e).__name__)
+async def test_gateway_abbruch_mitten_in_der_antwort_ist_ein_netzfehler(abbruch: httpx.TransportError) -> None:
+    class Abgebrochen(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b'{"revision": '
+            raise abbruch
+
+    client = httpx.AsyncClient(
+        base_url="http://learnhouse-api:9000/api/v1/learning/",
+        transport=httpx.MockTransport(lambda request: httpx.Response(200, stream=Abgebrochen())),
+    )
+    gateway = LearnHouseHttpGateway(
+        "http://learnhouse-api:9000/api/v1/learning", "s" * 32, client=client
+    )
+    with pytest.raises(LearnHouseGatewayError, match="unavailable") as info:
+        await gateway.werkstatt_stand_schreiben(
+            str(uuid4()), expected_revision=1, freigabe_id="f", kapitel=[]
+        )
+    assert info.value.status is None  # it may have been written
     await client.aclose()
 
 

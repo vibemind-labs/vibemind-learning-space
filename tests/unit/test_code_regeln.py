@@ -126,11 +126,16 @@ async def test_freigabe_liefert_die_gezeigten_regeln_aus_nicht_die_spaeteren(tmp
 
     s.kurs_aendern(COURSE, code_regeln={"pakete": "ohne_frage"})
     v = _vorbereiten(s, revision=2)
-    # Nach dem Anzeigen geaendert: ausgeliefert wird, was die Inhaberin gesehen hat.
+    # Nach dem Anzeigen geaendert: das erste Schreiben wird abgelehnt, eine Wiederholung (LearnHouse
+    # steht schon einen Stand weiter) liefert aus, was die Inhaberin gesehen hat.
     s.kurs_aendern(COURSE, code_regeln={"pakete": "nie"})
     katalog = Katalog()
+    with pytest.raises(ValueError, match="stand_veraltet"):
+        await freigabe_ausfuehren(
+            s, FakeGateway(), v["freigabe_id"], approval_ref="k2", learnhouse_revision=2,
+            quellen=QUELLEN, katalog=katalog)
     r = await freigabe_ausfuehren(
-        s, FakeGateway(), v["freigabe_id"], approval_ref="k2", learnhouse_revision=2,
+        s, FakeGateway(), v["freigabe_id"], approval_ref="k2", learnhouse_revision=3,
         quellen=QUELLEN, katalog=katalog)
 
     assert r["learnhouse_revision"] == 3

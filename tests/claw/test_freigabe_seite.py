@@ -221,6 +221,41 @@ def test_werkstatt_seite_zeigt_vergleich_und_befunde(uhr) -> None:
     assert 'name="viewport"' in page.text
 
 
+_LERNSTAND_NEU = (
+    "Kommt zu einem Thema eine Aufgabe neu dazu oder wird eine geändert oder gelöscht, fängt der "
+    "Lernstand zu diesem Thema neu an."
+)
+
+
+def _seite_mit(vergleich: dict[str, object], **angaben: object) -> str:
+    secret = werkzeuge._freigaben.merken(
+        "f-9", 3, 7,
+        {"art": "werkstatt", "course_id": "kurs-1", "titel": "Kurs", "nummer": 3, "learnhouse_revision": 7,
+         "blockiert": False, "nichts_zu_veroeffentlichen": False, "vergleich": vergleich, "befunde": [], **angaben},
+        art="werkstatt",
+    ).geheimnis
+    return _call("GET", f"/freigabe/{secret}").text
+
+
+@pytest.mark.parametrize("art", ["neu", "geaendert", "geloescht", "textkorrektur"])
+def test_werkstatt_seite_sagt_wann_der_lernstand_neu_anfaengt(uhr, art: str) -> None:
+    eintrag = {"task_id": "t1", "kapitel": "K1", "summary": "Dateien", "fassung_alt": 1, "fassung_neu": 2}
+    text = _seite_mit({art: [eintrag]}, letzte="2026-12-01T10:00:00+00:00")
+    assert (_LERNSTAND_NEU in text) is (art != "textkorrektur")
+    assert ("Textkorrektur (Lösung unverändert): 1" in text) is (art == "textkorrektur")
+    assert "Lernstand bleibt" not in text
+    # Before the first release there is nothing to lose; an older Learning does not say.
+    assert _LERNSTAND_NEU not in _seite_mit({art: [eintrag]}, letzte=None)
+    assert _LERNSTAND_NEU not in _seite_mit({art: [eintrag]})
+
+
+def test_werkstatt_seite_nennt_aufgaben_ohne_artvorsatz(uhr) -> None:
+    eintrag = {"task_id": "t1", "kapitel": "K1", "fassung_alt": None, "fassung_neu": 1}
+    text = _seite_mit({"neu": [{**eintrag, "summary": "number: Nullstelle berechnen"}, {**eintrag, "summary": ""}]})
+    assert "<strong>Nullstelle berechnen</strong>" in text and "number:" not in text
+    assert "<strong>Ohne Kurzfassung</strong>" in text
+
+
 def test_blockierte_werkstatt_seite_hat_keinen_aktiven_knopf(uhr, werkstatt_freigegeben) -> None:
     secret = _werkstatt(blockiert=True)
     page = _call("GET", f"/freigabe/{secret}")
@@ -468,6 +503,71 @@ def test_werkstatt_seite_ohne_regelaenderung_nennt_keine_regeln(uhr) -> None:
         art="werkstatt",
     ).geheimnis
     assert "Regeln für Programmieraufgaben" not in _call("GET", f"/freigabe/{secret}").text
+
+
+# Title, subject and order: only there if they changed.
+
+
+def _kursaenderung(**vergleich: object) -> str:
+    return werkzeuge._freigaben.merken(
+        "f-6", 8, 7,
+        {
+            "art": "werkstatt", "course_id": "kurs-1", "titel": "Kurs", "nummer": 8,
+            "learnhouse_revision": 7, "blockiert": False, "nichts_zu_veroeffentlichen": not vergleich,
+            "vergleich": {"neu": [], "geaendert": [], "textkorrektur": [], "geloescht": [], "unveraendert": 2,
+                          **vergleich},
+            "befunde": [],
+        },
+        art="werkstatt",
+    ).geheimnis
+
+
+def _kapitel(name: str, *titel: str) -> dict[str, object]:
+    return {"kapitel": name, "aufgaben": [{"task_id": f"t-{t}", "titel": t} for t in titel]}
+
+
+def test_werkstatt_seite_zeigt_titel_fach_und_reihenfolge(uhr) -> None:
+    page = _call("GET", "/freigabe/" + _kursaenderung(
+        titel={"alt": "Alter <i>Titel</i>", "neu": "<script>alert(1)</script>"},
+        fach_vorher="terminal", fach="mathe",
+        reihenfolge={"vorher": [_kapitel("K <1>", "Erste <a>", "Zweite")],
+                     "jetzt": [_kapitel("K <1>", "Zweite"), _kapitel("K2", "Erste <a>")]},
+    ))
+    assert page.status_code == 200
+    assert "Titel (bisher → neu)" in page.text
+    assert "Alter &lt;i&gt;Titel&lt;/i&gt; → &lt;script&gt;alert(1)&lt;/script&gt;" in page.text
+    assert "Fach (bisher → neu)" in page.text and "Terminal → Mathe" in page.text
+    _, _, folge = page.text.partition("Reihenfolge oder Kapitel geändert")
+    bisher, _, jetzt = folge.partition("Neu:")
+    assert "Bisher:" in bisher and bisher.index("Erste &lt;a&gt;") < bisher.index("Zweite") and "K2" not in bisher
+    assert jetzt.index("Zweite") < jetzt.index("K2") < jetzt.index("Erste &lt;a&gt;") and "K &lt;1&gt;" in jetzt
+    for roh in ("<script>alert", "<i>", "<a>", "<1>", "t-Zweite"):
+        assert roh not in page.text, roh
+    # Neither sentence denies what stands above.
+    assert "hat sich nichts geändert" not in page.text and "Unverändert:" not in page.text
+    assert "Aufgaben mit unverändertem Inhalt: 2" in page.text
+    assert '<button type="submit"' in page.text
+
+
+@pytest.mark.parametrize(("vergleich", "da"), [
+    ({"titel": {"alt": "", "neu": "Neu"}}, "Titel (bisher"),
+    ({"fach_vorher": "consulting", "fach": "<b>x</b>"}, "Fach (bisher"),
+    ({"reihenfolge": {"vorher": [_kapitel("A", "x")], "jetzt": [_kapitel("B", "x")]}}, "Reihenfolge oder Kapitel"),
+])
+def test_werkstatt_seite_zeigt_nur_was_sich_geaendert_hat(uhr, vergleich, da) -> None:
+    page = _call("GET", f"/freigabe/{_kursaenderung(**vergleich)}")
+    abschnitte = ("Titel (bisher", "Fach (bisher", "Reihenfolge oder Kapitel")
+    assert page.status_code == 200 and [a for a in abschnitte if a in page.text] == [da]
+    assert "hat sich nichts geändert" not in page.text and "<b>x</b>" not in page.text
+
+
+def test_aelterer_vergleich_sieht_aus_wie_bisher(uhr) -> None:
+    page = _call("GET", f"/freigabe/{_kursaenderung()}")
+    assert page.status_code == 200
+    assert (
+        "<p>Freigabe Nr. 8 gegenüber der letzten Freigabe:</p><p>Unverändert: 2</p>"
+        "<p>Seit der letzten Freigabe hat sich nichts geändert.</p>"
+    ) in page.text
 
 
 # "Sichtbar für": read from LearnHouse when the page is opened; never holds a release up.

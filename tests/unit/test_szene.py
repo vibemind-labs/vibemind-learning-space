@@ -83,15 +83,15 @@ def test_vorschau_zeigt_die_szene_mit_quellenzeile() -> None:
 
 def test_freigabe_weist_auf_ki_und_hochgeladene_bilder_hin_ohne_zu_sperren(tmp_path: Path) -> None:
     s = _store(tmp_path)
-    _aufgabe(s, offen(bild=SZENE), kapitel="Kapitel 1")
+    _aufgabe(s, offen(bild=SZENE), kapitel="Kapitel 1", summary="open: Aufgabe Kapitel 1")
     _aufgabe(s, offen(bild=BILD), kapitel="Kapitel 2")
     _aufgabe(s, offen(bild=EIGEN), kapitel="Kapitel 3")
-    _aufgabe(s, offen(bild=HOCHGELADEN), kapitel="Kapitel 4")
+    _aufgabe(s, offen(bild=HOCHGELADEN), kapitel="Kapitel 4", summary="open: Aufgabe Kapitel 4")
     r = _vorbereiten(s)
     hochgeladen = _befund(r, "bild_hochgeladen")
     assert len(hochgeladen) == 1 and hochgeladen[0]["blockierend"] is False and hochgeladen[0]["task_id"] is not None
-    assert "Kapitel 4" in hochgeladen[0]["text"] and "Rechte" in hochgeladen[0]["text"]
+    assert "„Aufgabe Kapitel 4“" in hochgeladen[0]["text"] and "Rechte" in hochgeladen[0]["text"]
     hinweise = _befund(r, "bild_ki")
     assert len(hinweise) == 1 and hinweise[0]["blockierend"] is False
-    assert "Kapitel 1" in hinweise[0]["text"] and "KI-erzeugt" in hinweise[0]["text"]
+    assert "„Aufgabe Kapitel 1“" in hinweise[0]["text"] and "KI-erzeugt" in hinweise[0]["text"]
     assert hinweise[0]["task_id"] is not None

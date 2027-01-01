@@ -116,6 +116,8 @@ _REASONS = {
     "konflikt": "Die Aufgabe wurde inzwischen geaendert - die neueste Fassung steht in `neueste`",
     "freigabe_nicht_offen": "Diese Freigabe ist nicht mehr offen - bitte erneut anzeigen",
     "learnhouse_stand_veraltet": "Der Kurs wurde in LearnHouse inzwischen geaendert - bitte erneut anzeigen",
+    "stand_veraltet": "Der Kurs wurde seit dem Anzeigen geaendert - bitte erneut anzeigen",
+    "freigabe_abgelaufen": "Der Vergleich ist aelter als zehn Minuten - bitte erneut anzeigen",
     "fach_geaendert": "Das Fach des Kurses wurde inzwischen geaendert - bitte erneut anzeigen",
     "nichts_zu_veroeffentlichen": "Seit der letzten Freigabe hat sich nichts geaendert",
     "freigabe_blockiert": "Die Freigabe ist durch Befunde blockiert",
@@ -846,8 +848,8 @@ def _seg(value: str) -> str:
     return quote(str(value), safe="")
 
 
-def _ws_get(path: str) -> dict[str, Any]:
-    return _run(lambda client: client.get(_WERKSTATT + path, roles=ROLE_AUTHOR))
+def _ws_get(path: str, *, timeout: float | None = None) -> dict[str, Any]:
+    return _run(lambda client: client.get(_WERKSTATT + path, roles=ROLE_AUTHOR, timeout=timeout))
 
 
 def _ws_post(path: str, body: dict[str, Any], *, timeout: float | None = None) -> dict[str, Any]:
@@ -862,7 +864,7 @@ def _ws_patch(path: str, body: dict[str, Any]) -> dict[str, Any]:
     return _run(
         lambda client: client.patch(
             _WERKSTATT + path, body, roles=ROLE_AUTHOR, extra=_AUTOR,
-            timeout=_FREIGEBEN_TIMEOUT_SECONDS,  # a changed task is checked before the answer
+            timeout=_PRUEFEN_TIMEOUT_SECONDS,  # a changed task is checked before the answer
         )
     )
 
@@ -1030,7 +1032,7 @@ def _zurueckholen(task_id: str, fassung: int | None, based_on: Any = _EGAL) -> d
     basis = {} if based_on is _EGAL else {"based_on": based_on}
     return _ws_post(
         f"/aufgaben/{_seg(task_id)}/zurueckholen", {"number": fassung, **basis},
-        timeout=_FREIGEBEN_TIMEOUT_SECONDS,  # the version is checked anew
+        timeout=_PRUEFEN_TIMEOUT_SECONDS,  # the version is checked anew
     )
 
 
@@ -1409,10 +1411,12 @@ def werkstatt_auftrag(auftrag_id: str) -> dict[str, Any]:
 TELEGRAM_SKRIPT_ENV = "LEARNING_CLAW_TELEGRAM_SKRIPT"
 LOG_DIR_ENV = "LEARNING_CLAW_LOG_DIR"
 _TELEGRAM_TIMEOUT_SECONDS = 20
-# Preparing checks every task anew (calculations and graphs in child processes); the release does
-# too, then writes LearnHouse and the practice catalog (drawn windows included). Both outlast the
-# client's normal 30 s.
-_FREIGEBEN_TIMEOUT_SECONDS = 120.0
+# Checking a task anew (calculations and graphs in child processes) outlasts the client's normal
+# 30 s.
+_PRUEFEN_TIMEOUT_SECONDS = 120.0
+# Preparing a release checks every task; the release does too, then writes LearnHouse (up to 60 s)
+# and the practice catalog (drawn windows included).
+_FREIGEBEN_TIMEOUT_SECONDS = 180.0
 
 
 def _log_ordner() -> Path:
@@ -1517,7 +1521,9 @@ def werkstatt_freigabe_anzeigen(course_id: str, neu_ausliefern: bool = False) ->
     """Bereitet die Freigabe eines Werkstatt-Kurses vor und zeigt, was sich fuer Lernende
     aendern wuerde: `vergleich` (neu, geaendert, textkorrektur, geloescht mit Kurzfassung und
     Fassung alt/neu; `unveraendert` als Zahl; `offline` und `zusammengefuehrt`: Lektionen und
-    Aufgaben, die danach nicht mehr online sind), `befunde` (mit `blockierend`), `blockiert` und
+    Aufgaben, die danach nicht mehr online sind; nur bei einer Aenderung auch `titel` mit alt/neu,
+    `fach_vorher` neben `fach` und `reihenfolge` mit den Kapiteln und Aufgaben vorher/jetzt),
+    `befunde` (mit `blockierend`), `blockiert` und
     `nichts_zu_veroeffentlichen`. Oeffnet die Freigabeseite im Browser dieses Rechners
     (`link_geoeffnet`) und schickt der Inhaberin, wenn eingerichtet, den Link aufs Handy
     (`handy_link_gesendet`). Freigeben kann nur die Inhaberin dort mit einem Klick, einmal und
@@ -1544,6 +1550,7 @@ def werkstatt_freigabe_anzeigen(course_id: str, neu_ausliefern: bool = False) ->
             "befunde": list(data.get("befunde") or []),
             "blockiert": bool(data["blockiert"]),
             "nichts_zu_veroeffentlichen": bool(data["nichts_zu_veroeffentlichen"]),
+            "letzte": data.get("letzte"),
         }
         anzeige = _freigaben.merken(
             inhalt["freigabe_id"], inhalt["nummer"], inhalt["learnhouse_revision"], inhalt,

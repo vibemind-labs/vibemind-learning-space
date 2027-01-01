@@ -4,10 +4,10 @@
 publishes once. Requests must come from loopback with a loopback Host header (no DNS
 rebinding), and a POST must carry this page's own Origin (no cross-site form posts).
 
-Werkstatt releases (``art == "werkstatt"``) show the comparison with the last release and the
-findings; the button is only active when nothing blocks. With ``LEARNING_CLAW_FREIGABE_BASIS``
-the page also accepts exactly that https host and origin: ``tailscale serve`` forwards the
-phone's request from loopback, so the client check stays as it is.
+Werkstatt releases (``art == "werkstatt"``) show the comparison with the last release (tasks,
+title, subject, order) and the findings; the button is only active when nothing blocks. With
+``LEARNING_CLAW_FREIGABE_BASIS`` the page also accepts exactly that https host and origin:
+``tailscale serve`` forwards the phone's request from loopback, so the client check stays as it is.
 
 Above the button both kinds say who can see the course, read from LearnHouse when the page is
 opened. Without an answer the page says so; the button stays active.
@@ -175,9 +175,21 @@ def _freigebbar(inhalt: dict[str, Any]) -> bool:
 _ABSCHNITTE = (
     ("neu", "Neu"),
     ("geaendert", "Geändert (Lösung oder Aufgabe anders, gilt für Lernende als neue Aufgabe)"),
-    ("textkorrektur", "Textkorrektur (Lernstand bleibt)"),
+    ("textkorrektur", "Textkorrektur (Lösung unverändert)"),
     ("geloescht", "Gelöscht"),
 )
+# Learner state belongs to the concept (`_lernstand_uebernehmen` in services/werkstatt/katalog.py). Same words as on
+# the course page.
+_LERNSTAND_NEU = (
+    "<p>Kommt zu einem Thema eine Aufgabe neu dazu oder wird eine geändert oder gelöscht, fängt der "
+    "Lernstand zu diesem Thema neu an.</p>"
+)
+
+
+def _aufgabe(eintrag: dict[str, Any]) -> str:
+    from ..services.werkstatt.titel import aufgaben_titel
+    titel = aufgaben_titel({"summary": eintrag.get("summary") or "", "chapter_title": "", "fassungen": []})
+    return titel or "Ohne Kurzfassung"
 
 
 def _fassung(eintrag: dict[str, Any]) -> str:
@@ -187,6 +199,40 @@ def _fassung(eintrag: dict[str, Any]) -> str:
     if neu is None:
         return f"bisher Fassung {int(alt)}"
     return f"Fassung {int(alt)} → {int(neu)}"
+
+
+_FACH_WORT = {"terminal": "Terminal", "mathe": "Mathe", "consulting": "AI-Consulting"}
+
+
+def _titel_und_fach(vergleich: dict[str, Any]) -> list[str]:
+    paare = []
+    if titel := vergleich.get("titel"):
+        paare.append(("Titel", titel.get("alt") or "Ohne Titel", titel.get("neu") or "Ohne Titel"))
+    if "fach_vorher" in vergleich:
+        alt, neu = str(vergleich["fach_vorher"]), str(vergleich.get("fach"))
+        paare.append(("Fach", _FACH_WORT.get(alt, alt), _FACH_WORT.get(neu, neu)))
+    return [
+        f"<h3>{was} (bisher → neu)</h3><p>{html.escape(str(alt))} → {html.escape(str(neu))}</p>"
+        for was, alt, neu in paare
+    ]
+
+
+def _reihenfolge_abschnitt(vergleich: dict[str, Any]) -> list[str]:
+    """Chapters and tasks before and now; Learning only names tasks that are in both."""
+    reihenfolge = vergleich.get("reihenfolge")
+    if not reihenfolge:
+        return []
+    teile = [
+        "<h3>Reihenfolge oder Kapitel geändert</h3>"
+        "<p>Neue und gelöschte Aufgaben stehen nicht in diesen Listen.</p>"
+    ]
+    for seite, wort in (("vorher", "Bisher"), ("jetzt", "Neu")):
+        teile.append(f"<p>{wort}:</p><ol>")
+        for k in reihenfolge.get(seite) or []:
+            aufgaben = "".join(f"<li>{html.escape(str(a.get('titel')))}</li>" for a in k.get("aufgaben") or [])
+            teile.append(f"<li><strong>{html.escape(str(k.get('kapitel')))}</strong><ol>{aufgaben}</ol></li>")
+        teile.append("</ol>")
+    return teile
 
 
 _ARTEN = {"lesson": "Lektion", "task": "Aufgabe"}
@@ -235,6 +281,8 @@ def _werkstatt_inhalt(inhalt: dict[str, Any]) -> str:
         f"<p>Freigabe Nr. {int(inhalt.get('nummer') or 0)} gegenüber der letzten Freigabe:</p>",
     ]
     vergleich = inhalt.get("vergleich") or {}
+    titel_und_fach, reihenfolge = _titel_und_fach(vergleich), _reihenfolge_abschnitt(vergleich)
+    teile.extend(titel_und_fach)
     for key, ueberschrift in _ABSCHNITTE:
         eintraege = vergleich.get(key) or []
         if not eintraege:
@@ -242,13 +290,18 @@ def _werkstatt_inhalt(inhalt: dict[str, Any]) -> str:
         teile.append(f"<h3>{html.escape(ueberschrift)}: {len(eintraege)}</h3><ul>")
         for e in eintraege:
             teile.append(
-                f"<li><strong>{html.escape(str(e.get('summary') or 'Ohne Kurzfassung'))}</strong> "
+                f"<li><strong>{html.escape(_aufgabe(e))}</strong> "
                 f"({html.escape(str(e.get('kapitel') or ''))}, {_fassung(e)})</li>"
             )
         teile.append("</ul>")
+    if inhalt.get("letzte") and any(vergleich.get(key) for key in ("neu", "geaendert", "geloescht")):
+        teile.append(_LERNSTAND_NEU)
+    teile.extend(reihenfolge)
     teile.extend(_offline_abschnitt(vergleich))
     teile.extend(_regeln_abschnitt(vergleich))
-    teile.append(f"<p>Unverändert: {int(vergleich.get('unveraendert') or 0)}</p>")
+    # The number counts tasks by their content; next to a new title or order it has to say so.
+    unveraendert = "Aufgaben mit unverändertem Inhalt" if titel_und_fach or reihenfolge else "Unverändert"
+    teile.append(f"<p>{unveraendert}: {int(vergleich.get('unveraendert') or 0)}</p>")
     befunde = inhalt.get("befunde") or []
     if befunde:
         teile.append("<h3>Befunde</h3><ul>")

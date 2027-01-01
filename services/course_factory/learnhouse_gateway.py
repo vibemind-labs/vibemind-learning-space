@@ -19,6 +19,8 @@ from spaces.learning.services.course_factory.schemas import CourseDraft, learnho
 _SERVICE_KEY_HEADER = "X-LearnHouse-Learning-Service-Key"
 _CORRELATION_HEADER = "X-VibeMind-Correlation-ID"
 _MAX_RESPONSE_BYTES = 2 * 1024 * 1024
+# LearnHouse writes a whole course in one transaction; a lost answer is worse than a slow one.
+_STAND_TIMEOUT_SECONDS = 60.0
 _ALLOWED_SERVICE_HOSTS = frozenset({"localhost", "learnhouse-api"})
 
 
@@ -150,12 +152,14 @@ class LearnHouseHttpGateway:
         kapitel: list[dict[str, object]],
         entfernen: list[str] | None = None,
         math: bool = False,
+        titel: str | None = None,
     ) -> dict[str, object]:
         """Write the released Werkstatt state (chapters, lessons, tasks) into the course.
 
         `entfernen` names the activity keys to take offline besides the Werkstatt ones that
         are missing; an empty list is left out of the body. `math` switches on formula
-        typesetting in the lesson pages (math courses only); it is sent only when true."""
+        typesetting in the lesson pages (math courses only); it is sent only when true.
+        `titel` renames the course; without it, LearnHouse keeps the name."""
         payload: dict[str, object] = {
             "expected_revision": expected_revision,
             "freigabe_id": freigabe_id,
@@ -165,11 +169,14 @@ class LearnHouseHttpGateway:
             payload["entfernen"] = list(entfernen)
         if math:
             payload["math"] = True
+        if titel is not None:
+            payload["titel"] = titel
         return await self._request_json(
             "PUT",
             f"courses/{course_id}/werkstatt-stand",
             correlation_id=str(uuid4()),
             payload=payload,
+            timeout_seconds=_STAND_TIMEOUT_SECONDS,
         )
 
     async def _course_mutation(
@@ -195,6 +202,7 @@ class LearnHouseHttpGateway:
         path: str,
         correlation_id: str,
         payload: dict[str, object] | None,
+        timeout_seconds: float | None,
     ) -> bytearray:
         async with client.stream(
             method,
@@ -204,6 +212,7 @@ class LearnHouseHttpGateway:
                 _CORRELATION_HEADER: correlation_id,
             },
             json=payload,
+            timeout=httpx.USE_CLIENT_DEFAULT if timeout_seconds is None else timeout_seconds,
         ) as response:
             if response.status_code < 200 or response.status_code >= 300:
                 body = bytearray()
@@ -230,16 +239,22 @@ class LearnHouseHttpGateway:
         *,
         correlation_id: str,
         payload: dict[str, object] | None = None,
+        timeout_seconds: float | None = None,
     ) -> dict[str, object]:
+        """`timeout_seconds` replaces the gateway's time limit for this one request."""
         try:
             if self._client is not None:
-                content = await self._read(self._client, method, path, correlation_id, payload)
+                content = await self._read(
+                    self._client, method, path, correlation_id, payload, timeout_seconds
+                )
             else:
                 async with httpx.AsyncClient(
                     base_url=self._base_url, timeout=self._timeout_seconds
                 ) as client:
-                    content = await self._read(client, method, path, correlation_id, payload)
-        except (httpx.TimeoutException, httpx.NetworkError) as error:
+                    content = await self._read(
+                        client, method, path, correlation_id, payload, timeout_seconds
+                    )
+        except httpx.TransportError as error:  # also a connection lost in the middle of the answer
             raise LearnHouseGatewayError("LearnHouse is unavailable") from error
         try:
             value = json.loads(content)
@@ -267,6 +282,7 @@ def _parse_course(value: dict[str, object]) -> LearnHouseCourseReadback:
             revision=course["revision"],
             review_status=course["review_status"],
             published=course["published"],
+            title=course.get("title"),
         )
     except (KeyError, TypeError, ValidationError) as error:
         raise LearnHouseGatewayError("LearnHouse course response is invalid") from error

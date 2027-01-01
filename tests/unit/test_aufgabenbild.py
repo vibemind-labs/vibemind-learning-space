@@ -88,7 +88,7 @@ def test_andere_aufgabentypen_tragen_kein_bild() -> None:
 
 
 def test_ein_bild_aendert_den_inhalt_aber_nicht_die_loesung() -> None:
-    # Fuer die Freigabe ist ein neues Bild eine Textkorrektur: der Lernstand bleibt.
+    # Fuer die Freigabe ist ein neues Bild eine Textkorrektur.
     assert loesung_hash(offen(bild=BILD)) == loesung_hash(offen())
     assert inhalt_hash(offen(bild=BILD)) != inhalt_hash(offen())
 

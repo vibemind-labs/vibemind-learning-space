@@ -42,7 +42,7 @@ from spaces.learning.tests.claw.test_runde_cli import (  # noqa: F401
 )
 from spaces.learning.tests.claw.test_runde_werkzeuge import (  # noqa: F401
     BILDER,
-    FUENFZEHN,
+    SECHZEHN,
     KEY,
     KOPF,
     KURS,
@@ -1030,9 +1030,16 @@ def test_die_uebrigen_werkzeuge_warnen_wie_bisher(lern: Learning, caplog: pytest
 
 def test_anweisung_nennt_genau_die_werkzeuge() -> None:
     text = arbeiter.ANWEISUNG.read_text(encoding="utf-8")
-    assert set(re.findall(r"`([^`]+)`", text)) == FUENFZEHN
-    assert not {w for w in re.findall(r"[a-zäöü]+(?:_[a-zäöü]+)+", text)} - FUENFZEHN
+    assert set(re.findall(r"`([^`]+)`", text)) == SECHZEHN
+    assert not {w for w in re.findall(r"[a-zäöü]+(?:_[a-zäöü]+)+", text)} - SECHZEHN
     assert len(text) < 6_000 and len(text.splitlines()) < 90
+
+
+def test_anweisung_zur_freigabe() -> None:
+    text = " ".join(arbeiter.ANWEISUNG.read_text(encoding="utf-8").split())
+    assert "Freigeben kann nur ein Mensch, auf dieser Seite unter „Freigabe zeigen“." in text
+    assert "Lernende sehen Änderungen erst nach der nächsten Freigabe" in text
+    assert "Link am Rechner" not in text and "noch nicht freigegeben" not in text
 
 
 # ---- Gegen das echte Learning ------------------------------------------------------------------------------

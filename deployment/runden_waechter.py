@@ -37,7 +37,7 @@ _ERLAUBT = _AUCH_GESTOPPT | {
     (_WERKSTATT, "kurs_lesen"), (_WERKSTATT, "kurs_aendern"), (_WERKSTATT, "aufgabe_anlegen"),
     (_WERKSTATT, "ausformulieren"), (_WERKSTATT, "aufgabe_aendern"),
     (_WERKSTATT, "aufgabe_loeschen"), (_WERKSTATT, "fassungen"), (_WERKSTATT, "vorschau"),
-    (_WERKSTATT, "zurueckholen"),
+    (_WERKSTATT, "zurueckholen"), (_WERKSTATT, "freigabe_vorschau"),
     (_GESPRAECH, "auswahl"),
     ("spaces.learning.deployment.lernsequenz_routes", "upload_media"),
 }
